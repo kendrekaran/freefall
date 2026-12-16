@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 // MARK: - Portability shims (Windows/Linux core builds)
 //
 // FreefallCore is pure logic and builds without AppKit, but it still uses a few Darwin-only nuts and
@@ -97,6 +101,65 @@ public struct CGEventFlags: OptionSet, Sendable {
     public static let maskAlternate = CGEventFlags(rawValue: 0x0008_0000)
     public static let maskCommand = CGEventFlags(rawValue: 0x0010_0000)
     public static let maskSecondaryFn = CGEventFlags(rawValue: 0x0080_0000)
+}
+
+#endif
+
+#if os(Windows) && canImport(FoundationNetworking)
+
+/// Buffering stand-in for `URLSession.AsyncBytes`, which Windows FoundationNetworking does not have
+/// (no `URLSession.bytes`). It loads the whole body with `data(for:)` — redirects and the
+/// `HTTPRedirectGuard` delegate behave exactly as on macOS — then replays the bytes. That loses
+/// streaming latency on Windows until the port implements true delegate-driven streaming
+/// (docs/WINDOWS.md milestone 3); correctness (parsing, caps, errors) is unchanged because the
+/// transport reads any byte sequence. Labelled here so nobody mistakes it for the real API.
+public struct BufferedByteStream: AsyncSequence, Sendable {
+    public typealias Element = UInt8
+    public typealias Failure = Error
+
+    public let data: Data
+
+    public init(data: Data) { self.data = data }
+
+    public struct Iterator: AsyncIteratorProtocol {
+        private var iterator: Data.Iterator
+
+        init(data: Data) { iterator = data.makeIterator() }
+
+        public mutating func next() async -> UInt8? { iterator.next() }
+    }
+
+    public func makeAsyncIterator() -> Iterator { Iterator(data: data) }
+
+    /// Lines split on LF (a trailing CR is dropped), mirroring `AsyncBytes.lines` as used by the
+    /// OpenCode event stream.
+    public var lines: AsyncStream<String> {
+        var result: [String] = []
+        var current: [UInt8] = []
+        for byte in data {
+            if byte == 0x0A {
+                if current.last == 0x0D { current.removeLast() }
+                result.append(String(decoding: current, as: UTF8.self))
+                current = []
+            } else {
+                current.append(byte)
+            }
+        }
+        if !current.isEmpty { result.append(String(decoding: current, as: UTF8.self)) }
+        return AsyncStream { continuation in
+            for line in result { continuation.yield(line) }
+            continuation.finish()
+        }
+    }
+}
+
+extension URLSession {
+    /// See `BufferedByteStream`: buffering fallback for the missing Windows streaming API.
+    public func bytes(for request: URLRequest,
+                      delegate: URLSessionTaskDelegate? = nil) async throws -> (BufferedByteStream, URLResponse) {
+        let (data, response) = try await data(for: request, delegate: delegate)
+        return (BufferedByteStream(data: data), response)
+    }
 }
 
 #endif

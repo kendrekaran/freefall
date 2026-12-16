@@ -72,7 +72,7 @@ final class ReleaseHardeningTests: XCTestCase {
     }
 
     func testTargetDescriptionDoesNotTrapOnNonFinitePoints() {
-        let target = Target.point(CGPoint(x: .infinity, y: .nan))
+        let target = Target.point(CGPoint(x: CGFloat(Double.infinity), y: CGFloat(Double.nan)))
         XCTAssertEqual(target.shortDescription, "0,0")
     }
 

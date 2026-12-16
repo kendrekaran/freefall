@@ -112,11 +112,16 @@ public final class HTTPModelSession: ClaudeSessioning {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
+        #if !os(Windows)
+        // Not settable in Windows FoundationNetworking (get-only / no such service types there).
         configuration.waitsForConnectivity = false
+        #endif
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 600
         configuration.httpMaximumConnectionsPerHost = 4
+        #if !os(Windows)
         configuration.networkServiceType = .responsiveData
+        #endif
         return URLSession(configuration: configuration, delegate: HTTPRedirectGuard.shared, delegateQueue: nil)
     }
 

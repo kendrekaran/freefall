@@ -327,7 +327,12 @@ enum HTTPModelErrors {
         case .cancelled:
             return "The request to \(provider) was cancelled."
         default:
+            #if os(Windows)
+            // Windows FoundationNetworking's URLError.Code(rawValue:) is failable.
+            return "Couldn't reach \(provider): \(code.map { URLError($0).localizedDescription } ?? "unknown error")"
+            #else
             return "Couldn't reach \(provider): \(URLError(code).localizedDescription)"
+            #endif
         }
     }
 
