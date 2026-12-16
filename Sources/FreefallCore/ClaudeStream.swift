@@ -267,7 +267,32 @@ public struct ClaudeLaunchConfig: Sendable, Equatable {
             "--disable-slash-commands",
             "--no-session-persistence",
             "--system-prompt", systemPrompt,
-        ] + extraArguments
+        ] + Self.filteredExtraArguments(extraArguments)
+    }
+
+    /// Flags an `extraArguments` caller may not use to undo the hardening above (`--tools`,
+    /// `--mcp-config`, a second `--system-prompt`, permission-mode overrides, …). A denied flag in
+    /// `--flag=value` form drops just that argument; in `--flag value` form its value is dropped too.
+    static let deniedExtraFlags: Set<String> = [
+        "--tools", "--mcp-config", "--strict-mcp-config", "--system-prompt", "--system-prompt-file",
+        "--append-system-prompt", "--allowedTools", "--disallowedTools", "--permission-mode",
+        "--dangerously-skip-permissions", "--dangerously-allow-all", "--allow-dangerously-skip-permissions",
+        "--add-dir", "--settings", "--setting-sources", "--plugin-dir", "--agents", "--model", "--effort",
+    ]
+
+    static func filteredExtraArguments(_ arguments: [String]) -> [String] {
+        var output: [String] = []
+        var skipNext = false
+        for argument in arguments {
+            if skipNext { skipNext = false; continue }
+            let flag = argument.split(separator: "=", maxSplits: 1).first.map(String.init) ?? argument
+            if deniedExtraFlags.contains(flag) {
+                if !argument.contains("=") { skipNext = true }
+                continue
+            }
+            output.append(argument)
+        }
+        return output
     }
 
     /// Environment for the child process: the user's environment minus variables that would make
@@ -278,8 +303,16 @@ public struct ClaudeLaunchConfig: Sendable, Equatable {
     /// (`CLAUDE_CODE_USE_BEDROCK` etc. — without it the CLI would quietly fall back to the first-party
     /// API), credentials, client certificates and the non-essential-traffic switch.
     public static func sanitizedEnvironment(_ base: [String: String]) -> [String: String] {
+        let bedrock = base["CLAUDE_CODE_USE_BEDROCK"] == "1" || base["CLAUDE_CODE_USE_BEDROCK"] == "true"
         var env = base.filter { key, _ in
             if key.hasPrefix("CLAUDE_CODE_") { return isUserConfiguration(key) }
+            if isSecretShapedEnvKey(key) {
+                // The child's own credentials are the exception: Claude's API-key env var (its
+                // documented auth path) and, for Bedrock setups only, the AWS credential variables.
+                if key == "ANTHROPIC_API_KEY" { return true }
+                if bedrock, ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"].contains(key) { return true }
+                return false
+            }
             return !(key == "CLAUDECODE" || key == "CLAUDE_PID" || key.hasPrefix("CLAUDE_AGENT_SDK")
                      || key == "CLAUDE_EFFORT")
         }
@@ -288,6 +321,17 @@ public struct ClaudeLaunchConfig: Sendable, Equatable {
         let current = (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
         env["PATH"] = (extra.filter { !current.contains($0) } + current).joined(separator: ":")
         return env
+    }
+
+    /// Whether an environment key looks like it carries a credential (`*_API_KEY`, `*_TOKEN`, `*SECRET*`,
+    /// `*PASSWORD*`, `*PRIVATE_KEY`, `*_KEY`). Child processes (the CLIs and anything they spawn) must not
+    /// inherit the whole launch environment: a same-user process can read another's env, so every secret
+    /// Freefall happened to be launched with would otherwise be handed to `claude`/`opencode`.
+    static func isSecretShapedEnvKey(_ key: String) -> Bool {
+        let upper = key.uppercased()
+        return upper.contains("_API_KEY") || upper.contains("_TOKEN") || upper.contains("SECRET")
+            || upper.contains("PASSWORD") || upper.contains("PASSWD") || upper.contains("PRIVATE_KEY")
+            || upper.hasSuffix("_KEY")
     }
 
     /// `CLAUDE_CODE_*` variables that are the user's own configuration rather than a parent session's.

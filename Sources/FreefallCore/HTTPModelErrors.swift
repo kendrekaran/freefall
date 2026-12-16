@@ -345,19 +345,27 @@ enum HTTPModelErrors {
         return safe
     }
 
-    /// `text` with the secret replaced, or nil if 10+ consecutive characters of it remain (a partial echo).
+    /// `text` with the secret replaced, or nil if a run of it remains (a partial echo). The scan is
+    /// case-insensitive and also ignores whitespace/punctuation, so an echo that was lowercased or spaced
+    /// out by a gateway is still caught; short secrets use a proportionally smaller window (fail closed:
+    /// dropping one error detail is cheaper than showing a key).
     static func redacted(_ text: String, secret: String) -> String? {
         let key = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return text }
-        let output = text.replacingOccurrences(of: key, with: "[redacted]")
-        let window = 10
-        let characters = Array(key)
-        if characters.count >= window {
-            for start in 0...(characters.count - window)
-            where output.contains(String(characters[start..<(start + window)])) {
-                return nil
+        let output = text.replacingOccurrences(of: key, with: "[redacted]", options: .caseInsensitive)
+        func echoes(_ needle: String, in haystack: String) -> Bool {
+            let window = needle.count >= 10 ? 10 : max(4, needle.count - 1)
+            guard needle.count >= window else { return false }
+            let characters = Array(needle)
+            return (0...(characters.count - window)).contains {
+                haystack.contains(String(characters[$0..<($0 + window)]))
             }
         }
+        let foldedKey = key.lowercased()
+        let foldedOutput = output.lowercased()
+        if echoes(foldedKey, in: foldedOutput) { return nil }
+        func stripped(_ value: String) -> String { String(value.filter { $0.isLetter || $0.isNumber }) }
+        if echoes(stripped(foldedKey), in: stripped(foldedOutput)) { return nil }
         return output
     }
 }

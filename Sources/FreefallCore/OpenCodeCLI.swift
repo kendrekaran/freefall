@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 let openCodeLog = Logger(subsystem: "app.freefall", category: "opencode")
 
@@ -151,9 +153,14 @@ public enum OpenCodeCLI {
 
     static func randomPassword() -> String {
         var bytes = [UInt8](repeating: 0, count: 24)
+        #if canImport(Security)
         if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
             return UUID().uuidString + UUID().uuidString
         }
+        #else
+        // No Security framework (Windows/Linux): the system random generator is CSPRNG-backed there.
+        for index in bytes.indices { bytes[index] = UInt8.random(in: 0...255) }
+        #endif
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -165,7 +172,7 @@ public enum OpenCodeCLI {
     public static func listModels() async throws -> [String] {
         guard let executable = await resolve() else { throw OpenCodeError.notInstalled }
         let support = supportDirectory()
-        try? FileManager.default.createDirectory(at: support.appendingPathComponent("config"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: support.appendingPathComponent("config"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let env = environment(base: ProcessInfo.processInfo.environment, configHome: support.appendingPathComponent("config"),
                               password: randomPassword(), configContent: configContent(agentPrompt: ""))
         let output = await Task.detached(priority: .userInitiated) {
@@ -235,7 +242,7 @@ final class OpenCodeServerProcess: @unchecked Sendable {
         let workDir = support.appendingPathComponent("workdir", isDirectory: true)
         let configHome = support.appendingPathComponent("config", isDirectory: true)
         let pidFile = support.appendingPathComponent("server.pid")
-        for dir in [workDir, configHome] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        for dir in [workDir, configHome] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
         stopLeftover(pidFile: pidFile)
 
         let password = OpenCodeCLI.randomPassword()

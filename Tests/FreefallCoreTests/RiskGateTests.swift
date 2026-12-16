@@ -36,7 +36,8 @@ final class RiskGateTests: XCTestCase {
         XCTAssertEqual(question(7), "Click “Place your order” in Mail?")
         XCTAssertNil(question(8))
         XCTAssertNil(question(9))
-        XCTAssertNil(RiskGate.question(for: click(.element(1), .right), screen: s, openedApp: nil), "a right-click opens a menu")
+        XCTAssertEqual(RiskGate.question(for: click(.element(1), .right), screen: s, openedApp: nil),
+                       "Click “Send” in Mail?", "a right-click is gated too: it opens the menu whose items get clicked next")
         XCTAssertNil(RiskGate.question(for: click(.element(42)), screen: s, openedApp: nil))
         XCTAssertNil(RiskGate.question(for: click(.element(1)), screen: nil, openedApp: nil))
         XCTAssertNil(RiskGate.question(for: .move(.element(1)), screen: s, openedApp: nil))

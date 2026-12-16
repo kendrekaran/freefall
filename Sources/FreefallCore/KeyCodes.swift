@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Key names → macOS virtual key codes (ANSI/US layout), and modifier parsing.

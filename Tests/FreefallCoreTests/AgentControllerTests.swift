@@ -444,14 +444,39 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(ui.said.last, "Okay, I stopped there.")
     }
 
-    func testModelsOwnConfirmIsNotAskedTwice() async {
+    func testModelsConfirmDoesNotSuppressTheGate() async {
         perception.labels = [9: "Send"]
         await startTask("email sam")
         session.reply("confirm \"Send the email to Sam?\"\nsay \"Sending\"\nclick #9\nclick #9\n")
         await waitUntil { session.sent.count == 2 }
-        XCTAssertEqual(ui.questions, ["Send the email to Sam?", "Click “Send” in TestApp?"],
-                       "a confirm covers the next risky command only")
+        // The model's own confirm asks its (unverifiable) question; the independent gate then asks
+        // about every risky click itself, so `confirm "Open Safari?"` + Send can never sail through.
+        XCTAssertEqual(ui.questions, ["Send the email to Sam?", "Click “Send” in TestApp?", "Click “Send” in TestApp?"])
         XCTAssertEqual(executor.performed.filter { $0 == click(9) }.count, 2)
+    }
+
+    func testInnocuousModelConfirmStillGetsTheGateQuestion() async {
+        perception.labels = [9: "Send"]
+        await startTask("email sam")
+        session.reply("confirm \"Open Safari?\"\nclick #9\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(ui.questions, ["Open Safari?", "Click “Send” in TestApp?"])
+    }
+
+    func testActionsAfterLookInTheSameReplyAreNotRun() async {
+        await startTask()
+        session.reply("click #3\nlook\nclick #3\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(executor.enqueued.filter { $0 == click(3) }.count, 1,
+                       "past `look` the gated screen is stale, so later lines wait for the next turn")
+    }
+
+    func testPerTurnActionCap() async {
+        await startTask()
+        session.reply(String(repeating: "click #3\n", count: 30))
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(executor.enqueued.filter { $0 == click(3) }.count, 25)
+        XCTAssertTrue(session.sentTexts[1].contains("too many actions in one reply"))
     }
 
     // MARK: Errors
