@@ -4,7 +4,7 @@ import Security
 /// API keys for the HTTP model backends, stored as generic passwords in the login keychain.
 ///
 /// Service "app.freefall.mac", one account per provider (e.g. "minimax", "anthropic", "custom").
-/// Items are readable after the first unlock and never synced to iCloud. Values are never logged.
+/// Items are readable only while the device is unlocked and never synced to iCloud. Values are never logged.
 ///
 /// Reads hit the keychain (a few milliseconds, and on an unsigned or re-signed build macOS may ask the
 /// user for permission), so read once and cache the key in memory rather than reading on every turn.
@@ -62,7 +62,9 @@ enum KeychainStore {
         let query = baseQuery(account: account)
         let attributes: [String: Any] = [
             kSecValueData as String: Data(value.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            // This-device-only while unlocked: never synced (the query also pins Synchronizable=false
+            // on the add path below), and unreadable on a locked device.
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
         let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess { return true }

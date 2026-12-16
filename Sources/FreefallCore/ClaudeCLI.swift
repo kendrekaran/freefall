@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// Finds the user's Claude Code CLI, reports whether it is installed and signed in, and builds
 /// the launch configuration for the agent's backend process.
@@ -112,10 +114,16 @@ public enum ClaudeCLI {
     }
 
     static func isExecutableFile(_ path: String) -> Bool {
+        #if canImport(ObjectiveC)
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
             && !isDirectory.boolValue
             && FileManager.default.isExecutableFile(atPath: path)
+        #else
+        // Windows has no ObjCBool directory probe (and `.exe` resolution differs); the port's
+        // `where.exe` discovery will do this properly. See docs/WINDOWS.md.
+        return FileManager.default.isExecutableFile(atPath: path)
+        #endif
     }
 
     private struct DetectionCache: Sendable {
@@ -163,7 +171,7 @@ public enum ClaudeCLI {
         if fm.fileExists(atPath: configDir + "/.credentials.json") { return true }
         let lookup = ClaudeProcessRunner.run("/usr/bin/security",
                                              ["find-generic-password", "-s", "Claude Code-credentials"],
-                                             environment: ProcessInfo.processInfo.environment,
+                                             environment: ClaudeLaunchConfig.sanitizedEnvironment(ProcessInfo.processInfo.environment),
                                              workingDirectory: home, timeout: 3)
         if let lookup, !lookup.timedOut, lookup.status == 0 { return true }
         if let data = fm.contents(atPath: home + "/.claude.json"),
@@ -278,7 +286,9 @@ public enum ClaudeCLI {
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = base.appendingPathComponent("Freefall/workspace", isDirectory: true)
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            // Owner-only: the CLI runs here with the user's credentials, so other local accounts
+            // get no traversal/list access to whatever it writes.
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             return dir.path
         } catch {
             claudeCLILog.error("Couldn't create the workspace directory: \(error.localizedDescription, privacy: .public)")
@@ -297,10 +307,14 @@ public enum ClaudeCLI {
         guard let path = locate(override: settings.claudePath) else { return nil }
         let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let effort = settings.effort.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A value starting with `-` could be re-read as a CLI flag after `--model`/`--effort`
+        // (`--dangerously-skip-permissions`): fall back to the defaults instead of passing it through.
+        let safeModel = model.hasPrefix("-") ? "haiku" : model
+        let safeEffort = effort.hasPrefix("-") ? "low" : effort
         return ClaudeLaunchConfig(
             executablePath: path,
-            model: model.isEmpty ? "haiku" : model,
-            effort: effort.isEmpty ? "low" : effort,
+            model: safeModel.isEmpty ? "haiku" : safeModel,
+            effort: safeEffort.isEmpty ? "low" : safeEffort,
             systemPrompt: SystemPrompt.build(customInstructions: settings.customInstructions),
             workingDirectory: workingDirectory()
         )
@@ -381,7 +395,12 @@ private final class ClaudePipeCollector: @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [state, finished] in
             ClaudePipeReading.readUntilEOF(handle) { chunk in
                 let data = Data(chunk)
-                state.withLock { $0.append(data) }
+                state.withLock {
+                    $0.append(data)
+                    // Keep only a tail: callers read version/status/errors from the end of the output,
+                    // and a flooding child (or a grandchild holding the pipe) must not grow memory.
+                    if $0.count > 262_144 { $0.removeFirst($0.count - 131_072) }
+                }
             }
             try? handle.close()
             finished.signal()
@@ -396,7 +415,17 @@ private final class ClaudePipeCollector: @unchecked Sendable {
 
 /// Blocking pipe reads with POSIX `read(2)`: returns as soon as any bytes arrive (unlike
 /// `FileHandle.read(upToCount:)`, which waits for the full count) and never raises Objective-C exceptions.
+///
+/// On Windows there is no POSIX `read` on pipe handles: the port will read with `ReadFile` instead
+/// (docs/WINDOWS.md). Until then this reports EOF immediately, so CLI status probes degrade to
+/// "no output" rather than hanging or crashing; the macOS path is unchanged.
 enum ClaudePipeReading {
+    #if os(Windows)
+    static func readUntilEOF(_ handle: FileHandle, bufferSize: Int = 64 * 1024,
+                             _ onChunk: (UnsafeRawBufferPointer) -> Void) {
+        _ = (handle, bufferSize, onChunk)
+    }
+    #else
     static func readUntilEOF(_ handle: FileHandle, bufferSize: Int = 64 * 1024,
                              _ onChunk: (UnsafeRawBufferPointer) -> Void) {
         withExtendedLifetime(handle) {
@@ -415,4 +444,5 @@ enum ClaudePipeReading {
             }
         }
     }
+    #endif
 }

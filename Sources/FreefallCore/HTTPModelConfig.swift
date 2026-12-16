@@ -246,7 +246,11 @@ public struct HTTPModelConfig: Sendable, Equatable {
     private static func ipv4Octets(_ host: String) -> [Int]? {
         let parts = host.split(separator: ".", omittingEmptySubsequences: false)
         let octets = parts.compactMap { part -> Int? in
-            guard !part.isEmpty, part.count <= 3, part.allSatisfy(\.isASCII), let value = Int(part), (0...255).contains(value) else {
+            // Leading zeros are rejected: resolvers that read "010" as octal (8) would disagree with the
+            // decimal reading here (10, private) and could route a key-bearing cleartext request to a
+            // public address.
+            guard !part.isEmpty, part.count <= 3, !(part.count > 1 && part.hasPrefix("0")),
+                  part.allSatisfy(\.isASCII), let value = Int(part), (0...255).contains(value) else {
                 return nil
             }
             return value
@@ -255,6 +259,13 @@ public struct HTTPModelConfig: Sendable, Equatable {
     }
 
     var trimmedAPIKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// `requestTimeout` clamped to a sane range, so a crafted value can't make a turn hang (or fail
+    /// instantly). Non-finite or non-positive values fall back to the default.
+    var effectiveRequestTimeout: TimeInterval {
+        guard requestTimeout.isFinite, requestTimeout > 0 else { return 60 }
+        return min(max(requestTimeout, 5), 300)
+    }
 
     /// What is wrong with this configuration, if anything (checked by `start()` and before every turn).
     public func validationError() -> HTTPModelSessionError? {

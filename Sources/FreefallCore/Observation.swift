@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// One UI element from the frontmost app's accessibility tree.
@@ -217,12 +219,10 @@ public enum ObservationFormatter {
     /// and a `<` that could open a tag becomes `‹`, so on-screen text can never look like the end of
     /// the `<screen>` block or a `<user>` message. Truncated to `max` characters.
     static func clean(_ s: String, max: Int) -> String {
+        let all = Array(s.unicodeScalars)
         var scalars = String.UnicodeScalarView()
         var pendingSpace = false
-        var iterator = s.unicodeScalars.makeIterator()
-        var next = iterator.next()
-        while let scalar = next {
-            next = iterator.next()
+        for (index, scalar) in all.enumerated() {
             switch scalar.properties.generalCategory {
             case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
                 pendingSpace = !scalars.isEmpty // Leading and trailing spaces are dropped.
@@ -240,7 +240,18 @@ public enum ObservationFormatter {
             }
             switch scalar {
             case "\"": scalars.append("'")
-            case "<" where next.map(startsTag) ?? false: scalars.append("‹")
+            case "<":
+                // Look past invisible format characters: "<\u{200B}user>" must not become a forged tag
+                // once the zero-width space is dropped.
+                var nextVisible = index + 1
+                while nextVisible < all.count, all[nextVisible].properties.generalCategory == .format {
+                    nextVisible += 1
+                }
+                if nextVisible < all.count, startsTag(all[nextVisible]) {
+                    scalars.append("‹")
+                } else {
+                    scalars.append(scalar)
+                }
             default: scalars.append(scalar)
             }
         }

@@ -102,12 +102,14 @@ final class AppLauncher {
     /// "opened Safari". Before opening a file or URL that needs approval (see the type comment),
     /// awaits `approve` with a question naming it; `approve` throws to cancel the open.
     /// Throws `AppLauncherError` (with name suggestions), `CancellationError`, or what `approve` throws.
-    func open(_ target: String, approve: (String) async throws -> Void) async throws -> String {
+    /// `approve` receives the display prompt and an exact approval key (the full, untruncated target):
+    /// a prompt truncated for display must never alias two different opens onto one approval.
+    func open(_ target: String, approve: (_ prompt: String, _ key: String) async throws -> Void) async throws -> String {
         let query = target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
         guard !query.isEmpty else { throw AppLauncherError.emptyTarget }
 
         if let url = Self.explicitURL(from: query) {
-            if let prompt = Self.approvalPrompt(for: url) { try await approve(prompt) }
+            if let prompt = Self.approvalPrompt(for: url) { try await approve(prompt, url.absoluteString) }
             return try await openURL(url)
         }
 
@@ -480,7 +482,8 @@ final class AppLauncher {
               resolved.pathExtension.lowercased() == "app" else { return false }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let folders = ["/Applications", "/System/Applications", "/System/Library/CoreServices", home + "/Applications"]
-        return folders.contains { path.hasPrefix($0 + "/") }
+        // Test the resolved path: a symlink in a trusted folder pointing outside it is not a standard app.
+        return folders.contains { resolved.path.hasPrefix($0 + "/") }
     }
 
     /// `apple.com`, `github.com/x`, `192.168.1.1/admin` → https (http for IPv4 addresses).

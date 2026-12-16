@@ -42,3 +42,33 @@ jobs:
 
       - name: Test
         run: swift test
+
+  # Windows prep (docs/WINDOWS.md): the pure-logic core must keep building on Windows while the
+  # macOS app is unchanged. This builds FreefallCore only — the AppKit executable target (and the
+  # test bundle, whose stubs assume Darwin URLProtocol/process behaviour) are not built here yet.
+  windows-core:
+    name: Windows (FreefallCore build)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # Put the MSVC environment (LIB/INCLUDE) in place so swiftc can link against the CRT/SDK.
+      - name: Visual Studio developer environment
+        uses: compnerd/gha-setup-vsdevenv@v7
+
+      - name: Install Swift
+        uses: compnerd/gha-setup-swift@v0.5.1
+        with:
+          swift-version: swift-6.4.2-release
+          swift-build: 6.4.2-RELEASE
+
+      - name: Show toolchain
+        run: swift --version
+
+      - name: Build FreefallCore
+        run: swift build --target FreefallCore

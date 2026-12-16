@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Where an action points.
@@ -150,8 +152,15 @@ public extension Target {
     var shortDescription: String {
         switch self {
         case let .element(id): return "#\(id)"
-        case let .point(p): return "\(Int(p.x.rounded())),\(Int(p.y.rounded()))"
+        case let .point(p): return "\(Self.displayCoordinate(p.x)),\(Self.displayCoordinate(p.y))"
         }
+    }
+
+    /// A rounded coordinate clamped to a safe range: `Int(inf)`/`Int(nan)` traps, and a point built from
+    /// non-finite model output must never crash the app.
+    static func displayCoordinate(_ value: CGFloat) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(min(max(value.rounded(), -1_000_000_000), 1_000_000_000))
     }
 }
 

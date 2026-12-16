@@ -23,7 +23,7 @@ enum DryRun {
             return 2
         }
         if let config = api.config {
-            print("model: \(config.model) on \(config.providerName) (\(config.baseURL.absoluteString)), screenshots \(config.sendsImages ? "on" : "off")\n")
+            print("model: \(config.model) on \(config.providerName) (\(config.redactedBaseURL)), screenshots \(config.sendsImages ? "on" : "off")\n")
             session = makeAPISession(config)
         } else {
             _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread

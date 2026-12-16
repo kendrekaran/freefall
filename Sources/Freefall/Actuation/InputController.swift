@@ -158,10 +158,12 @@ final class InputController {
     // MARK: - Keyboard
 
     /// Types text into the focused element. `\n` presses Return and `\t` presses Tab; other
-    /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted.
-    func type(_ text: String) async {
+    /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted onto
+    /// the general pasteboard, unless `allowPaste` is false (secure/unclassified fields: the text
+    /// must never sit where any app can read it, so it is typed in chunks instead).
+    func type(_ text: String, allowPaste: Bool = true) async {
         guard !text.isEmpty, !Task.isCancelled else { return }
-        if willPaste(text) {
+        if allowPaste, willPaste(text) {
             await paste(text)
             return
         }

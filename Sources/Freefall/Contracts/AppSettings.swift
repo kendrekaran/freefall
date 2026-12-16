@@ -274,11 +274,27 @@ final class AppSettings: ObservableObject {
         return Self.parseBaseURL(providerBaseURLs[preset.id] ?? "")
     }
 
-    /// Stores (or, when empty, clears) the base URL of a preset.
+    /// Stores (or, when empty, clears) the base URL of a preset. A value carrying URL credentials
+    /// (`https://user:pass@host`, `…?key=…`) is stored with them stripped: settings persist in plain
+    /// UserDefaults, and `parseBaseURL` rejects such values anyway, so keeping them only risks a leak.
     func setBaseURL(_ text: String, for preset: ModelPreset) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (providerBaseURLs[preset.id] ?? "") != trimmed else { return }
-        if trimmed.isEmpty { providerBaseURLs.removeValue(forKey: preset.id) } else { providerBaseURLs[preset.id] = trimmed }
+        if trimmed.isEmpty { providerBaseURLs.removeValue(forKey: preset.id); return }
+        if let parsed = Self.parseBaseURL(trimmed) {
+            providerBaseURLs[preset.id] = parsed.absoluteString
+            return
+        }
+        var value = trimmed
+        if var components = URLComponents(string: trimmed),
+           components.user != nil || components.password != nil || components.query != nil || components.fragment != nil {
+            components.user = nil
+            components.password = nil
+            components.query = nil
+            components.fragment = nil
+            if let cleaned = components.string { value = cleaned }
+        }
+        providerBaseURLs[preset.id] = value
     }
 
     /// The URL requests go to: the user's base URL, else the preset's.
@@ -350,6 +366,10 @@ final class AppSettings: ObservableObject {
         }
         guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty else { return nil }
+        // Credentials-in-URL (`https://user:pass@host`, `…?key=…`) are rejected, not silently kept:
+        // the value is persisted in plain UserDefaults and printed by debug modes, and the API key
+        // belongs in the Keychain field, not the address.
+        guard url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }
         return url
     }
 

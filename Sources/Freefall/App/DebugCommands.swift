@@ -18,7 +18,11 @@ struct DebugOptions {
         modelID = Self.value(after: "--model", in: arguments)
         if let raw = Self.value(after: "--base-url", in: arguments) {
             baseURL = AppSettings.parseBaseURL(raw)
-            if baseURL == nil { problem = "--base-url needs an http:// or https:// URL, got \(raw)" }
+            if baseURL == nil {
+                // Never echo the raw value: it may carry credentials (`https://token@…`) into logs.
+                let shown = URL(string: raw).map(HTTPModelConfig.redactedURLString) ?? "<invalid URL>"
+                problem = "--base-url needs an http:// or https:// URL without credentials, got \(shown)"
+            }
         }
     }
 
@@ -96,7 +100,7 @@ enum ModelListing {
             let names = preset.backend == .openCode
                 ? try await OpenCodeCLI.listModels()
                 : try await HTTPModelSession.listModels(config, modelsURL: options.baseURL == nil ? preset.modelsURL : nil)
-            print("\(names.count) models from \(config.providerName) (\(config.baseURL.absoluteString)):")
+            print("\(names.count) models from \(config.providerName) (\(config.redactedBaseURL)):")
             names.forEach { print($0) }
             return 0
         } catch {
@@ -146,7 +150,7 @@ enum TaskRunner {
         }
         if let config = api.config {
             session = makeAPISession(config)
-            print("model: \(config.model) on \(config.providerName) (\(config.baseURL.absoluteString)), screenshots \(config.sendsImages ? "on" : "off")")
+            print("model: \(config.model) on \(config.providerName) (\(config.redactedBaseURL)), screenshots \(config.sendsImages ? "on" : "off")")
         } else {
             _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread
             guard ClaudeCLI.makeLaunchConfig(settings: frozen) != nil else {

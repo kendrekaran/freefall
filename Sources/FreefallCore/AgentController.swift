@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 private let agentLog = Logger(subsystem: "app.freefall", category: "agent")
 
@@ -255,7 +257,14 @@ public final class AgentController: ActionExecutorDelegate {
     public func executorDidFail(_ action: Action, error: String) {
         instantRunFailed = true
         // The model hears about it through `executor.takeFeedback()` in the next <screen>.
-        let what = action.shortDescription
+        // Typed text is never echoed here: `shortDescription` includes it, and the failing field may
+        // be a password field (the executor's activity line masks this; the failure line must too).
+        let what: String
+        switch action {
+        case let .type(text): what = "type \(text.count) characters"
+        case let .set(target, text): what = "set \(target.shortDescription) (\(text.count) characters)"
+        default: what = action.shortDescription
+        }
         ui.agentActivity("Couldn't \(what.prefix(1).lowercased() + what.dropFirst()): \(error)")
     }
 
@@ -645,6 +654,12 @@ public final class AgentController: ActionExecutorDelegate {
         var syntheticText: String?
         /// The latest command that touches the UI is a `confirm`, which covers the next risky one.
         var confirmCoversNext = false
+        /// A `look` or `done` ended this batch: later lines in the same reply were written against a
+        /// screen that no longer exists, so they are not run (the model sees the fresh screen next turn).
+        var barrier = false
+        /// Total `wait` time enqueued this turn, and whether the per-turn cap already reported itself.
+        var waitedMs = 0
+        var capNotified = false
         /// The target of an `open` in this batch: later commands probably go to that app.
         var openedApp: String?
         /// The commands of this turn that touch the UI (for spotting a batch that repeats without effect).
@@ -689,35 +704,63 @@ public final class AgentController: ActionExecutorDelegate {
     private func process(_ results: [ParseResult]) {
         for result in results {
             guard acceptingStream else { return } // A callback may have stopped or steered us.
+            guard !turn.barrier else { return } // Past `look`/`done`: the screen this batch was gated on is stale.
             switch result {
             case .action(.done):
                 turn.hadValidOutput = true
                 turn.sawDone = true
+                turn.barrier = true
             case let .action(.look(screenshot)):
                 turn.hadValidOutput = true
                 turn.sawLook = true
                 turn.wantScreenshot = turn.wantScreenshot || screenshot
+                turn.barrier = true
             case let .action(action):
                 enqueue(action)
             case let .prose(text):
                 enqueue(.say(text))
             case let .invalid(line, reason):
-                turn.invalid.append("could not run '\(line)': \(reason)")
+                // Capped: the format reminder quotes these back, and a flood of them helps no one.
+                if turn.invalid.count < 20 {
+                    turn.invalid.append("could not run '\(line)': \(reason)")
+                }
             }
         }
     }
 
+    /// Caps on one turn's commands: a single reply must not stream unbounded actions or waits.
+    private static let maxUIActionsPerTurn = 25
+    private static let maxWaitMsPerTurn = 60_000
+
     private func enqueue(_ action: Action) {
         turn.hadValidOutput = true
         if action.touchesUI {
+            if turn.uiActions.count >= Self.maxUIActionsPerTurn {
+                if !turn.capNotified {
+                    turn.capNotified = true
+                    turn.invalid.append("too many actions in one reply; they were dropped after \(Self.maxUIActionsPerTurn). Keep replies short.")
+                }
+                return
+            }
             turn.sawUIAction = true
             turn.uiActions.append(action)
         }
+        if case let .wait(milliseconds) = action {
+            if turn.waitedMs + milliseconds > Self.maxWaitMsPerTurn {
+                if !turn.capNotified {
+                    turn.capNotified = true
+                    turn.invalid.append("too much waiting in one reply; extra waits were dropped.")
+                }
+                return
+            }
+            turn.waitedMs += milliseconds
+        }
         if turn.firstActionMs == nil { turn.firstActionMs = Self.elapsedMilliseconds(since: turn.sentAt) }
         // The prompt asks for `confirm` right before anything outward-facing or destructive; when the
-        // model left it out, ask the user anyway.
-        if !turn.confirmCoversNext,
-           let question = RiskGate.question(for: action, screen: screenForGate, openedApp: turn.openedApp) {
+        // model left it out, ask anyway. The gate's question is never suppressed by a model-written
+        // `confirm`: the model controls that text, so `confirm "Open Safari?"` before a Send click
+        // would otherwise approve a benign-sounding question and execute the send ungated.
+        if let question = RiskGate.question(for: action, screen: screenForGate, openedApp: turn.openedApp) {
             executor.enqueue(.confirm(question))
         }
         switch action {

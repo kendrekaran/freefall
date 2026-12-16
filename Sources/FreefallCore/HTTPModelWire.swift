@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 // MARK: - Conversation
 
 /// One message of the conversation `HTTPModelSession` keeps (backend-neutral).
@@ -336,7 +340,7 @@ enum HTTPModelWire {
         let config = plan.config
         var request = URLRequest(url: anthropicMessagesURL(config.baseURL),
                                  cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-                                 timeoutInterval: config.requestTimeout)
+                                 timeoutInterval: config.effectiveRequestTimeout)
         request.httpMethod = "POST"
         applyExtraHeaders(config, to: &request)
         applyAPIKey(config, style: config.apiKeyHeader, url: anthropicMessagesURL(config.baseURL), to: &request)
@@ -351,7 +355,7 @@ enum HTTPModelWire {
         let config = plan.config
         var request = URLRequest(url: ollamaURL(config.baseURL, path: "/api/chat"),
                                  cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-                                 timeoutInterval: config.requestTimeout)
+                                 timeoutInterval: config.effectiveRequestTimeout)
         request.httpMethod = "POST"
         applyExtraHeaders(config, to: &request)
         request.setValue("application/json", forHTTPHeaderField: "content-type")
@@ -364,7 +368,7 @@ enum HTTPModelWire {
         let config = plan.config
         let url = openAIChatURL(config.baseURL)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-                                 timeoutInterval: config.requestTimeout)
+                                 timeoutInterval: config.effectiveRequestTimeout)
         request.httpMethod = "POST"
         applyExtraHeaders(config, to: &request)
         applyAPIKey(config, style: .bearer, url: url, to: &request)
@@ -644,16 +648,31 @@ func jsonObject(_ text: String) -> [String: Any]? {
 /// Splits a byte stream into lines (LF or CRLF), keeping empty lines (they end SSE events). Lines are only
 /// decoded as UTF-8 once complete, so multi-byte characters split across network reads are safe.
 struct HTTPLineSplitter {
+    /// Lines longer than this are dropped and `overflowed` is set: a hostile or broken server that never
+    /// sends a newline must not grow memory without bound. Callers check `overflowed` after feeding.
+    static let maxLineBytes = 1 << 20
+
     private var buffer: [UInt8] = []
+    private(set) var overflowed = false
 
     /// Feeds one byte; returns a line when `byte` ends it.
     mutating func push(_ byte: UInt8) -> String? {
-        guard byte == 0x0A else {
-            buffer.append(byte)
+        if byte == 0x0A {
+            if overflowed {
+                buffer.removeAll(keepingCapacity: true)
+                return nil
+            }
+            defer { buffer.removeAll(keepingCapacity: true) }
+            return Self.decode(buffer)
+        }
+        guard !overflowed else { return nil }
+        if buffer.count >= Self.maxLineBytes {
+            overflowed = true
+            buffer.removeAll(keepingCapacity: true)
             return nil
         }
-        defer { buffer.removeAll(keepingCapacity: true) }
-        return Self.decode(buffer)
+        buffer.append(byte)
+        return nil
     }
 
     mutating func push<S: Sequence>(contentsOf bytes: S) -> [String] where S.Element == UInt8 {
@@ -666,7 +685,7 @@ struct HTTPLineSplitter {
 
     /// The unterminated remainder at end of stream, if any.
     mutating func finish() -> String? {
-        guard !buffer.isEmpty else { return nil }
+        guard !overflowed, !buffer.isEmpty else { return nil }
         defer { buffer.removeAll() }
         return Self.decode(buffer)
     }
@@ -685,9 +704,15 @@ struct SSEParser {
         var data: String
     }
 
+    /// Events carrying more than this are dropped (`overflowed` is set): many `data:` lines with no blank
+    /// separator must not accumulate without bound.
+    static let maxDataCharacters = 4 << 20
+
     private var event: String?
     private var data: [String] = []
+    private var dataCharacters = 0
     private var hasData = false
+    private(set) var overflowed = false
 
     /// Feeds one line (without its terminator). Returns a message when the line completes one.
     mutating func feed(line: String) -> Message? {
@@ -710,6 +735,15 @@ struct SSEParser {
             event = String(value)
             return pending
         case "data":
+            dataCharacters += value.count + 1
+            if dataCharacters > Self.maxDataCharacters {
+                overflowed = true
+                event = nil
+                data.removeAll()
+                dataCharacters = 0
+                hasData = false
+                return nil
+            }
             data.append(String(value))
             hasData = true
             return nil
@@ -725,6 +759,7 @@ struct SSEParser {
         defer {
             event = nil
             data.removeAll()
+            dataCharacters = 0
             hasData = false
         }
         guard hasData else { return nil }
@@ -880,6 +915,11 @@ struct ThinkTagFilter {
     /// The visible part of `text` that can be released now.
     mutating func feed(_ text: String) -> String {
         pending += text
+        // Reasoning held in `.start`/`.undecided` is never shown: cap what is retained so a reply that
+        // never closes its `<think>` tag cannot grow memory without bound (visible text drains each call).
+        if pending.count > 262_144 {
+            pending = String(pending.suffix(131_072))
+        }
         var output = ""
         while true {
             switch state {
@@ -1011,7 +1051,10 @@ enum HTTPModelTransport {
         }
     }
 
-    static func readBody(_ bytes: URLSession.AsyncBytes, limit: Int) async throws -> String {
+    // Generic over the byte sequence rather than naming `URLSession.AsyncBytes`: that nested type
+    // does not exist in Windows FoundationNetworking, while `bytes(for:)` still returns a UInt8 sequence.
+    static func readBody<Bytes: AsyncSequence>(_ bytes: Bytes, limit: Int) async throws -> String
+        where Bytes.Element == UInt8 {
         var data = Data()
         for try await byte in bytes {
             data.append(byte)
@@ -1020,7 +1063,8 @@ enum HTTPModelTransport {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func readAnthropicSSE(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readAnthropicSSE<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         var splitter = HTTPLineSplitter()
         var parser = SSEParser()
         var finished = false
@@ -1031,13 +1075,15 @@ enum HTTPModelTransport {
                     if event == .finished { finished = true }
                     emit(event)
                 }
-            } else if line.hasPrefix("{"), strayJSON.utf8.count < 64 * 1024 {
+            } else if line.hasPrefix("{"), strayJSON.utf8.count + line.utf8.count <= 64 * 1024 {
                 // Not SSE: some gateways answer a streaming request with a plain JSON error body.
                 strayJSON += line
             }
+            if parser.overflowed { throw HTTPModelFailure.invalidResponse }
         }
         for try await byte in bytes {
             if let line = splitter.push(byte) { try handle(line) }
+            if splitter.overflowed { throw HTTPModelFailure.invalidResponse }
         }
         if let line = splitter.finish() { try handle(line) }
         if let message = parser.finish() {
@@ -1056,7 +1102,8 @@ enum HTTPModelTransport {
 
     /// A non-streaming JSON answer: an error body (sometimes sent with status 200) or a complete message
     /// from a server that ignored `stream: true`.
-    private static func readAnthropicJSON(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readAnthropicJSON<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         let body = try await readBody(bytes, limit: 8 * 1024 * 1024)
         guard let object = jsonObject(body) else { throw HTTPModelFailure.invalidResponse }
         if let failure = HTTPModelErrors.failure(json: object, status: nil) { throw failure }
@@ -1072,8 +1119,9 @@ enum HTTPModelTransport {
     /// OpenAI SSE: text from `choices[0].delta.content` until `data: [DONE]`. A stream that ends without
     /// `[DONE]` still counts as complete once a finish reason arrived (some servers omit it). Inline
     /// `<think>` reasoning is removed by `thinkFilter`.
-    private static func readOpenAISSE(_ bytes: URLSession.AsyncBytes, thinkFilter: ThinkTagFilter,
-                                      emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOpenAISSE<Bytes: AsyncSequence>(_ bytes: Bytes, thinkFilter: ThinkTagFilter,
+                                                            emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         var splitter = HTTPLineSplitter()
         var parser = SSEParser()
         var filter = thinkFilter
@@ -1104,13 +1152,15 @@ enum HTTPModelTransport {
         func handle(_ line: String) throws {
             if let message = parser.feed(line: line) {
                 try deliver(message)
-            } else if line.hasPrefix("{") || line.hasPrefix("["), strayJSON.utf8.count < 64 * 1024 {
+            } else if line.hasPrefix("{") || line.hasPrefix("["), strayJSON.utf8.count + line.utf8.count <= 64 * 1024 {
                 // Not SSE: some gateways answer a streaming request with a plain JSON error body.
                 strayJSON += line
             }
+            if parser.overflowed { throw HTTPModelFailure.invalidResponse }
         }
         for try await byte in bytes {
             if let line = splitter.push(byte) { try handle(line) }
+            if splitter.overflowed { throw HTTPModelFailure.invalidResponse }
         }
         if let line = splitter.finish() { try handle(line) }
         if let message = parser.finish() { try deliver(message) }
@@ -1124,7 +1174,8 @@ enum HTTPModelTransport {
 
     /// A non-streaming JSON answer: an error body (sometimes sent with status 200) or a complete
     /// `chat.completion` from a server that ignored `stream: true`.
-    private static func readOpenAIJSON(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOpenAIJSON<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         let body = try await readBody(bytes, limit: 8 * 1024 * 1024)
         guard let object = jsonObject(body) ?? HTTPModelErrors.firstJSONObjectInArray(body) else {
             throw HTTPModelFailure.invalidResponse
@@ -1146,7 +1197,8 @@ enum HTTPModelTransport {
         emit(.finished)
     }
 
-    private static func readOllama(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOllama<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         var splitter = HTTPLineSplitter()
         var started = false
         var finished = false
@@ -1164,6 +1216,7 @@ enum HTTPModelTransport {
         }
         for try await byte in bytes {
             if let line = splitter.push(byte) { try handle(line) }
+            if splitter.overflowed { throw HTTPModelFailure.invalidResponse }
         }
         if let line = splitter.finish() { try handle(line) }
         if !finished { throw HTTPModelFailure.truncated }

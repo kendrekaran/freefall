@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 /// The model backend for OpenCode (opencode.ai): runs `opencode serve` in the background
 /// (`OpenCodeServerProcess`) and talks to it over its local HTTP API. A drop-in replacement for
 /// `ClaudeSession`, with the same contract as `HTTPModelSession`:
@@ -206,7 +210,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     private func createSession(generation gen: UInt64, server: OpenCodeServerProcess) {
         Task { [weak self] in
             do {
-                let created = try await self?.post(server, path: "/session", body: ["title": "Freefall"])
+                let created = try await self?.post(server, segments: ["session"], body: ["title": "Freefall"])
                 guard let self, self.generation == gen else { return }
                 guard let id = created?["id"] as? String else { throw OpenCodeError.failed("OpenCode didn't create a session.") }
                 self.sessionID = id
@@ -242,16 +246,18 @@ public final class OpenCodeSession: ClaudeSessioning {
 
     // MARK: Events
 
-    private func startEventStream(server: OpenCodeServerProcess, generation gen: UInt64) {
+    private func startEventStream(server: OpenCodeServerProcess, generation gen: UInt64, attempt: Int = 0) {
         eventTask?.cancel()
         var request = URLRequest(url: server.url.appendingPathComponent("event"))
         request.setValue(server.authorization, forHTTPHeaderField: "Authorization")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let session = streamSession
         eventTask = Task { [weak self] in
+            var delivered = false
             do {
                 let (bytes, _) = try await session.bytes(for: request)
                 for try await line in bytes.lines {
+                    delivered = true
                     guard let self, self.generation == gen else { return }
                     self.receive(line: line)
                 }
@@ -265,7 +271,15 @@ public final class OpenCodeSession: ClaudeSessioning {
                 self.fail(turn, message: "Lost the connection to OpenCode.")
             }
             self.flushOutbox()
-            if server.isRunning { self.startEventStream(server: server, generation: gen) }
+            if server.isRunning {
+                // Back off before reconnecting (0.5 s doubling to 5 s): a server that accepts and
+                // immediately closes must not spin this loop. A stream that delivered gets a fresh count.
+                let nextAttempt = delivered ? 0 : attempt + 1
+                let delayMs = min(500 * (1 << min(nextAttempt, 4)), 5_000)
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard self.generation == gen, !Task.isCancelled, server.isRunning else { return }
+                self.startEventStream(server: server, generation: gen, attempt: nextAttempt)
+            }
         }
     }
 
@@ -298,8 +312,13 @@ public final class OpenCodeSession: ClaudeSessioning {
                     turn.messageStarted = true
                     outbox.append(.messageStart)
                 }
-                turn.text += text
-                outbox.append(.textDelta(text))
+                // Cap the accumulated reply: a runaway stream must not grow memory/history without bound.
+                if turn.text.utf8.count + text.utf8.count > (1 << 20) {
+                    fail(turn, message: "OpenCode's reply was too large to use. Try again.")
+                } else {
+                    turn.text += text
+                    outbox.append(.textDelta(text))
+                }
             case let .usage(input, output, cacheRead, finish):
                 turn.input = input ?? turn.input
                 turn.output = output ?? turn.output
@@ -366,7 +385,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         ]
         turn.promptTask = Task { [weak self] in
             do {
-                _ = try await self?.post(server, path: "/session/\(sessionID)/prompt_async", body: body)
+                _ = try await self?.post(server, segments: ["session", sessionID, "prompt_async"], body: body)
             } catch {
                 guard let self, self.active === turn, !Task.isCancelled else { return }
                 self.fail(turn, message: "OpenCode didn't accept the message: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
@@ -400,10 +419,13 @@ public final class OpenCodeSession: ClaudeSessioning {
         startNextTurnIfIdle()
     }
 
-    private func fail(_ turn: ActiveTurn, message: String) {
+    private func fail(_ turn: ActiveTurn, message rawMessage: String) {
         guard active === turn else { return }
         active = nil
         turn.promptTask?.cancel()
+        // Server-supplied error text is collapsed, capped and token-redacted before it reaches the
+        // log, the panel or the conversation history (a gateway may echo credentials in its errors).
+        let message = Self.sanitizedUserText(rawMessage)
         openCodeLog.error("Turn failed (\(turn.config.model, privacy: .public)): \(message, privacy: .public)")
         outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs))
         startNextTurnIfIdle()
@@ -423,9 +445,21 @@ public final class OpenCodeSession: ClaudeSessioning {
                             terminalReason: TurnResult.modelAPIErrorReason))]
     }
 
+    /// Server text made safe to show and log: one line, capped, with bearer/basic tokens and key-shaped
+    /// strings redacted.
+    nonisolated static func sanitizedUserText(_ message: String) -> String {
+        var text = message.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        text = text.replacingOccurrences(of: "(?i)\\b(bearer|basic)\\s+\\S+", with: "$1 [redacted]",
+                                         options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?i)\\b(?:sk|pk)-[A-Za-z0-9_-]{8,}", with: "[redacted]",
+                                         options: .regularExpression)
+        if text.count > 300 { text = String(text.prefix(299)) + "…" }
+        return text
+    }
+
     /// OpenCode's message as the user sees it, naming OpenCode.
     nonisolated static func userMessage(_ message: String) -> String {
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizedUserText(message)
         let lowered = trimmed.lowercased()
         if lowered.contains("free usage") || lowered.contains("free limit") || lowered.contains("free tier") {
             return "OpenCode's free usage limit is reached for now. Try again later, pick another provider in Freefall Settings, or subscribe to OpenCode Go."
@@ -455,12 +489,12 @@ public final class OpenCodeSession: ClaudeSessioning {
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.post(server, path: "/permission/\(requestID)/reply", body: body)
+                _ = try await self.post(server, segments: ["permission", requestID, "reply"], body: body)
             } catch where Self.isNotFound(error) {
                 return
             } catch {
                 do {
-                    _ = try await self.post(server, path: "/session/\(sessionID)/permissions/\(requestID)", body: ["response": "reject"])
+                    _ = try await self.post(server, segments: ["session", sessionID, "permissions", requestID], body: ["response": "reject"])
                 } catch where Self.isNotFound(error) {
                     return
                 } catch {
@@ -484,7 +518,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     private func abortOpenCodeSession(server: OpenCodeServerProcess, sessionID: String) {
-        Task { [weak self] in _ = try? await self?.post(server, path: "/session/\(sessionID)/abort", body: [:]) }
+        Task { [weak self] in _ = try? await self?.post(server, segments: ["session", sessionID, "abort"], body: [:]) }
     }
 
     private func dropTurns() {
@@ -497,8 +531,22 @@ public final class OpenCodeSession: ClaudeSessioning {
 
     // MARK: HTTP
 
-    private func post(_ server: OpenCodeServerProcess, path: String, body: [String: Any]) async throws -> [String: Any]? {
-        var request = URLRequest(url: URL(string: server.url.absoluteString + path)!)
+    /// The URL for `segments` on the local server, each percent-encoded. Session/request ids come
+    /// from the server and are passed as whole segments: an id containing `/`, `?` or a space stays
+    /// one segment, and a string that still won't form a URL is an error, never a force-unwrap crash.
+    nonisolated static func serverURL(_ base: URL, segments: [String]) -> URL? {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~!$&'()*+,;=:@"))
+        let encoded = segments
+            .map { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
+            .joined(separator: "/")
+        return URL(string: base.absoluteString + "/" + encoded)
+    }
+
+    private func post(_ server: OpenCodeServerProcess, segments: [String], body: [String: Any]) async throws -> [String: Any]? {
+        guard let url = Self.serverURL(server.url, segments: segments) else {
+            throw OpenCodeError.failed("OpenCode gave an unusable session id.")
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(server.authorization, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

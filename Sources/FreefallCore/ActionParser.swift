@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Result of parsing one line of the model's reply.
@@ -25,7 +27,10 @@ public enum ActionParser {
     /// closing tags), which is skipped. nil for any other line. Recovered commands are parsed and
     /// risk-checked like any other line.
     static func toolCallMarkup(_ line: String) -> String? {
-        guard line.contains("DSML"), line.contains("<") else { return nil }
+        // Only a line that *starts* with the markup is a wrapped command: DSML text inside a quoted
+        // `say "…"` argument is content the user should see, not a command to run.
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("<"), trimmed.contains("DSML") else { return nil }
         guard let start = line.range(of: "invoke name=\"") else { return "" }
         var payload = String(line[start.upperBound...])
         if let close = payload.range(of: "</") { payload = String(payload[..<close.lowerBound]) }
@@ -193,7 +198,6 @@ public enum ActionParser {
         var target = c.target()
         var dx = 0, dy = 0
         var direction: String?
-        var amount: Int?
         var numbers: [Int] = []
         while !c.isAtEnd {
             // The target may also come last: "scroll down 3 at #5".
@@ -211,8 +215,9 @@ public enum ActionParser {
             }
         }
         if let direction {
-            amount = numbers.first.map(abs) ?? 5
-            let a = min(amount ?? 5, 100)
+            let rawAmount = numbers.first ?? 5
+            // `abs(Int.min)` traps; clamp before taking the absolute value.
+            let a = rawAmount == Int.min ? 100 : min(abs(rawAmount), 100)
             switch direction {
             case "up": dy = -a
             case "down": dy = a
@@ -398,7 +403,7 @@ public enum ActionParser {
                 }
                 return nil
             }
-            if text.hasPrefix("[") && text.hasSuffix("]"), let id = Int(text.dropFirst().dropLast()) {
+            if text.hasPrefix("[") && text.hasSuffix("]"), let id = Int(text.dropFirst().dropLast()), id >= 0 {
                 index += 1
                 return .element(id)
             }
@@ -461,9 +466,12 @@ public enum ActionParser {
                     index += 1
                 }
             }
-            guard let v = value else { return nil }
+            guard let v = value, v.isFinite else { return nil }
             index += 1
-            return Int((unitSeconds ? v * 1000 : v).rounded())
+            let milliseconds = unitSeconds ? v * 1000 : v
+            guard !milliseconds.isNaN else { return nil }
+            // Clamp as a Double first: `Int(1e308)` traps, and the 15 s cap must be reached, not crashed on.
+            return Int(min(max(milliseconds, 0), 15_000).rounded())
         }
 
         /// The remaining text: the first quoted token if it comes next, otherwise the raw rest of the line
@@ -550,7 +558,10 @@ public enum ActionParser {
             let cleaned = s.trimmingCharacters(in: CharacterSet(charactersIn: "@()[]"))
             return cleaned.split(separator: ",", omittingEmptySubsequences: true).compactMap { part -> CGFloat? in
                 let p = part.trimmingCharacters(in: CharacterSet(charactersIn: " ;)("))
-                return Double(p).map { CGFloat($0) }
+                // Reject non-finite and absurd magnitudes (`inf`, `nan`, `1e308`): they become invalid
+                // targets instead of points that crash later formatting/execution.
+                guard let value = Double(p), value.isFinite, abs(value) <= 1_000_000 else { return nil }
+                return CGFloat(value)
             }
         }
     }
@@ -559,7 +570,12 @@ public enum ActionParser {
 /// Splits a streaming reply into lines and parses each complete line as soon as it arrives,
 /// so actions can run while the model is still writing.
 public struct StreamingActionParser: Sendable {
+    /// A single unterminated line longer than this is discarded up to its newline: a broken or hostile
+    /// provider streaming megabytes with no newline must not grow memory (or rescan time) without bound.
+    static let maxPendingCharacters = 64 * 1024
+
     private var buffer = ""
+    private var discarding = false
 
     public init() {}
 
@@ -567,7 +583,23 @@ public struct StreamingActionParser: Sendable {
     public mutating func feed(_ chunk: String) -> [ParseResult] {
         buffer += chunk
         var results: [ParseResult] = []
-        while let nl = buffer.firstIndex(where: { $0.isNewline }) {
+        while true {
+            if discarding {
+                if let nl = buffer.firstIndex(where: { $0.isNewline }) {
+                    buffer.removeSubrange(...nl)
+                    discarding = false
+                    continue
+                }
+                buffer = ""
+                break
+            }
+            guard let nl = buffer.firstIndex(where: { $0.isNewline }) else {
+                if buffer.count > Self.maxPendingCharacters {
+                    discarding = true
+                    buffer = ""
+                }
+                break
+            }
             let line = String(buffer[..<nl])
             buffer.removeSubrange(...nl)
             if let r = ActionParser.parse(line: line) { results.append(r) }
@@ -577,12 +609,12 @@ public struct StreamingActionParser: Sendable {
 
     /// Parse whatever is left (the last line usually has no trailing newline).
     public mutating func finish() -> [ParseResult] {
-        defer { buffer = "" }
-        guard let r = ActionParser.parse(line: buffer) else { return [] }
+        defer { buffer = ""; discarding = false }
+        guard !discarding, let r = ActionParser.parse(line: buffer) else { return [] }
         return [r]
     }
 
-    public mutating func reset() { buffer = "" }
+    public mutating func reset() { buffer = ""; discarding = false }
 
     /// Text received but not yet terminated by a newline.
     public var pending: String { buffer }

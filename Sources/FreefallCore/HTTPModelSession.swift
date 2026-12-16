@@ -1,5 +1,11 @@
 import Foundation
+
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(os)
 import os
+#endif
 
 private let modelLog = Logger(subsystem: "app.freefall", category: "model-http")
 
@@ -106,11 +112,16 @@ public final class HTTPModelSession: ClaudeSessioning {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
+        #if !os(Windows)
+        // Not settable in Windows FoundationNetworking (get-only / no such service types there).
         configuration.waitsForConnectivity = false
+        #endif
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 600
         configuration.httpMaximumConnectionsPerHost = 4
+        #if !os(Windows)
         configuration.networkServiceType = .responsiveData
+        #endif
         return URLSession(configuration: configuration, delegate: HTTPRedirectGuard.shared, delegateQueue: nil)
     }
 
@@ -247,9 +258,17 @@ public final class HTTPModelSession: ClaudeSessioning {
         var request = URLRequest(url: HTTPModelWire.ollamaURL(baseURL, path: "/api/tags"),
                                  cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5)
         request.httpMethod = "GET"
-        guard let (data, response) = try? await session.data(for: request, delegate: HTTPRedirectGuard.shared),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        // Read with a cap: `data(for:)` would load a hostile endpoint's whole body into memory.
+        guard let (bytes, response) = try? await session.bytes(for: request, delegate: HTTPRedirectGuard.shared),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > 1024 * 1024 { return [] }
+            }
+        } catch { return [] }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let models = object["models"] as? [[String: Any]] else { return [] }
         return models.compactMap { $0["name"] as? String ?? $0["model"] as? String }
     }
@@ -267,21 +286,51 @@ public final class HTTPModelSession: ClaudeSessioning {
         if let problem = config.endpointValidationError(), modelsURL == nil || problem != .missingAPIKey(provider: config.providerName) {
             throw ModelListingError(message: problem.errorDescription ?? "Check Freefall Settings.")
         }
+        // An explicit models URL must not become a way to send this provider's key (or extra headers)
+        // to a different or cleartext origin: same rule as the base URL, plus same-origin when a key
+        // or secret-bearing header would be attached. Shipped presets list models on their own host.
+        if let modelsURL {
+            let scheme = modelsURL.scheme?.lowercased()
+            guard scheme == "http" || scheme == "https", let host = modelsURL.host, !host.isEmpty else {
+                throw ModelListingError(message: HTTPModelErrors.message(for: HTTPModelFailure.invalidResponse, config: config))
+            }
+            if scheme == "http", !HTTPModelConfig.isLocalNetwork(modelsURL) {
+                throw ModelListingError(message: HTTPModelSessionError.insecureBaseURL(provider: config.providerName).errorDescription
+                    ?? "Check Freefall Settings.")
+            }
+            let sendsSecrets = !config.trimmedAPIKey.isEmpty || !config.extraHeaders.isEmpty
+            if sendsSecrets, !HTTPRedirectGuard.allowsRedirect(from: config.baseURL, to: modelsURL) {
+                throw ModelListingError(message: "\(config.providerName) gave a model-list address on a different server; Freefall won't send your key there.")
+            }
+        }
         let request = HTTPModelWire.modelsRequest(for: config, modelsURL: modelsURL)
         let session = urlSession ?? makeURLSession()
         defer { if urlSession == nil { session.finishTasksAndInvalidate() } }
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request, delegate: HTTPRedirectGuard.shared)
+            let (bytes, resp) = try await session.bytes(for: request, delegate: HTTPRedirectGuard.shared)
+            response = resp
+            guard let http = resp as? HTTPURLResponse else {
+                throw ModelListingError(message: HTTPModelErrors.message(for: HTTPModelFailure.invalidResponse, config: config))
+            }
+            if let redirect = HTTPRedirectGuard.failure(for: http, request: request) {
+                throw ModelListingError(message: HTTPModelErrors.message(for: redirect, config: config))
+            }
+            // Capped read: a model list is small; `data(for:)` would buffer a hostile body whole.
+            var collected = Data()
+            for try await byte in bytes {
+                collected.append(byte)
+                if collected.count > 4 * 1024 * 1024 {
+                    throw ModelListingError(message: "\(config.providerName) sent a model list that's too large to read.")
+                }
+            }
+            data = collected
         } catch let error as URLError {
             throw ModelListingError(message: HTTPModelErrors.transportMessage(code: error.code.rawValue, config: config))
         }
         guard let http = response as? HTTPURLResponse else {
             throw ModelListingError(message: HTTPModelErrors.message(for: HTTPModelFailure.invalidResponse, config: config))
-        }
-        if let redirect = HTTPRedirectGuard.failure(for: http, request: request) {
-            throw ModelListingError(message: HTTPModelErrors.message(for: redirect, config: config))
         }
         let body = String(decoding: data, as: UTF8.self)
         guard (200..<300).contains(http.statusCode) else {
@@ -396,6 +445,13 @@ public final class HTTPModelSession: ClaudeSessioning {
             if !turn.messageStarted {
                 turn.messageStarted = true
                 outbox.append(.messageStart)
+            }
+            // A server that never stops streaming must not grow the reply (and history) without bound.
+            let textLimit = max(1 << 20, min(turn.config.maxTokens, 65_536) * 16)
+            if turn.text.utf8.count + text.utf8.count > textLimit {
+                fail(turn, error: HTTPModelFailure.invalidResponse)
+                flushOutbox()
+                return
             }
             turn.text += text
             outbox.append(.textDelta(text))
@@ -514,10 +570,15 @@ public final class HTTPModelSession: ClaudeSessioning {
         case let failure as HTTPModelFailure:
             switch failure {
             case let .api(status, type, _, code):
-                return "api status=\(status.map(String.init) ?? "-") type=\(type ?? "-") code=\(code.map(String.init) ?? "-")"
+                // The server's `type` is logged: keep only word characters and cap it, so a hostile
+                // echo (huge, or a credential smuggled in the type field) can't persist in the log.
+                let safeType = type.map { String(String($0.filter { $0.isLetter || $0.isNumber || "._-".contains($0) }).prefix(40)) } ?? "-"
+                return "api status=\(status.map(String.init) ?? "-") type=\(safeType) code=\(code.map(String.init) ?? "-")"
             case let .transport(code): return "transport \(code)"
             case .truncated: return "truncated"
-            case let .emptyReply(reason): return "empty reply (\(reason ?? "-"))"
+            case let .emptyReply(reason):
+                let safeReason = reason.map { String(String($0.filter { $0.isLetter || $0.isNumber || "._-".contains($0) }).prefix(40)) } ?? "-"
+                return "empty reply (\(safeReason))"
             case .invalidResponse: return "invalid response"
             case .invalidRequest: return "invalid request"
             case .redirected: return "redirected to another origin"

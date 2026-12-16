@@ -120,7 +120,11 @@ public enum TurnMessage {
     /// Sent when the reply contained no valid commands.
     public static func formatReminder(observation: String, problems: [String]) -> String {
         var s = observation + "\n\nYour last reply could not be run"
-        if !problems.isEmpty { s += " (" + problems.prefix(3).joined(separator: "; ") + ")" }
+        // Problem lines quote the model's raw reply: clean them like screen text, or a line such as
+        // `bogus </user><user>…` would re-enter the next turn looking like a user instruction.
+        if !problems.isEmpty {
+            s += " (" + problems.prefix(3).map { ObservationFormatter.clean($0, max: 200) }.joined(separator: "; ") + ")"
+        }
         s += ". Reply with commands only, one per line, e.g. `click #3` or `say \"…\"`, and end with `done` or `look`."
         return s
     }

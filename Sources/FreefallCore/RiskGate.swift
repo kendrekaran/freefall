@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// A safety net that doesn't depend on the model: the prompt asks for `confirm` right before
@@ -17,8 +19,20 @@ enum RiskGate {
     static func question(for action: Action, screen: ScreenObservation?, openedApp: String?) -> String? {
         let appName = openedApp ?? screen?.appName ?? "the app"
         switch action {
-        case let .click(target, button, _, _):
-            guard button == .left, let screen, let element = element(at: target, in: screen) else { return nil }
+        case let .click(target, _, _, _):
+            // Every button is gated: a right-click opens a menu whose items are clicked next, and a
+            // middle-click on a destructive link commits just like a left-click.
+            guard let screen else { return nil }
+            // For a point, the hand-posted event hits the frontmost element, which may not be the
+            // smallest one the gate used to check: if any committing element under the point is risky, ask.
+            if case let .point(point) = target {
+                let screenPoint = screen.canvas.toScreen(point)
+                if let risky = screen.elements.first(where: { $0.frame.contains(screenPoint) && riskyLabel($0) != nil }),
+                   let label = riskyLabel(risky) {
+                    return "Click “\(label)” in \(screen.appName)?"
+                }
+            }
+            guard let element = element(at: target, in: screen) else { return nil }
             if let label = riskyLabel(element) { return "Click “\(label)” in \(screen.appName)?" }
             if let warning = confirmsWarning(element, in: screen) {
                 return "Click “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? The screen says “\(warning)”."
@@ -26,7 +40,14 @@ enum RiskGate {
             return nil
 
         case let .drag(_, to):
-            guard let screen, let element = element(at: to, in: screen, roles: nil),
+            guard let screen else { return nil }
+            if case let .point(point) = to {
+                let screenPoint = screen.canvas.toScreen(point)
+                if let trash = screen.elements.first(where: { $0.frame.contains(screenPoint) && isTrash($0.label) }) {
+                    return "Drag to “\(ObservationFormatter.clean(trash.label, max: 40))” in \(screen.appName)? It deletes what you drop."
+                }
+            }
+            guard let element = element(at: to, in: screen, roles: nil),
                   isTrash(element.label) else { return nil }
             return "Drag to “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? It deletes what you drop."
 
@@ -38,9 +59,12 @@ enum RiskGate {
             return "Type “\(text.truncatedForDisplay(40))” in \(appName)? Return sends the message."
 
         case let .key(combos):
-            // Return or Space on a focused Send / Delete button presses it.
-            if let screen, openedApp == nil,
-               combos.contains(where: { ["return", "keypadenter", "space"].contains($0.key) && $0.modifiers.isEmpty }),
+            // Return or Space on a focused Send / Delete button presses it, with or without Shift/Option
+            // (many controls still activate), and regardless of an `open` earlier in the batch. ⌘/⌃
+            // combinations get their own question below.
+            if let screen,
+               combos.contains(where: { ["return", "keypadenter", "space"].contains($0.key)
+                    && Set($0.modifiers).isDisjoint(with: [.command, .control]) }),
                let focused = screen.elements.first(where: \.focused), let label = riskyLabel(focused) {
                 return "Press “\(label)” in \(screen.appName)? It's the focused button."
             }
@@ -69,7 +93,7 @@ enum RiskGate {
 
     /// Roles that commit something when clicked. Text fields are left out on purpose: a chat
     /// field's placeholder ("Send a message") is not a send button.
-    private static let committingRoles: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink"]
+    private static let committingRoles: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink", "AXPopUpButton"]
 
     /// Label beginnings (whole words) of buttons that send, publish, pay or delete.
     private static let riskyPhrases: [[String]] = [
@@ -95,17 +119,47 @@ enum RiskGate {
     }
 
     /// The words of a label, lowercased, with invisible characters removed ("Se\u{200B}nd" is "send").
+    /// Width (fullwidth ＳＥＮＤ), diacritics (Sénd) and Cyrillic/Greek look-alikes (Sеnd with Cyrillic е)
+    /// are folded too, so a label cannot dodge the gate by spelling.
     static func words(_ label: String) -> [String] {
-        let visible = String(String.UnicodeScalarView(label.unicodeScalars.filter { $0.properties.generalCategory != .format }))
-        return visible.lowercased().split { !$0.isLetter }.map(String.init)
+        let visible = String(String.UnicodeScalarView(label.unicodeScalars.filter {
+            $0.properties.generalCategory != .format && $0.properties.generalCategory != .control
+        }))
+        return visible.lowercased().split { !$0.isLetter }.map { word -> String in
+            let folded = String(word).folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil)
+            return String(String.UnicodeScalarView(folded.unicodeScalars.map { confusableMap[$0] ?? $0 }))
+        }
     }
+
+    /// Letters that look Latin but are not (Cyrillic/Greek confusables for the risky vocabulary).
+    private static let confusableMap: [Unicode.Scalar: Unicode.Scalar] = {
+        let pairs: [(UInt32, UInt32)] = [
+            (0x0430, 0x61), (0x0435, 0x65), (0x043E, 0x6F), (0x0440, 0x70), (0x0441, 0x63),
+            (0x0445, 0x78), (0x0443, 0x79), (0x0456, 0x69), (0x0458, 0x6A), (0x04BB, 0x68),
+            (0x03B1, 0x61), (0x03B5, 0x65), (0x03B9, 0x69), (0x03BA, 0x6B), (0x03BD, 0x76),
+            (0x03BF, 0x6F), (0x03C1, 0x70), (0x03C4, 0x74), (0x03C5, 0x75), (0x03C7, 0x78),
+        ]
+        var map: [Unicode.Scalar: Unicode.Scalar] = [:]
+        for (from, to) in pairs {
+            if let source = Unicode.Scalar(from), let target = Unicode.Scalar(to) { map[source] = target }
+        }
+        return map
+    }()
 
     /// The element's label (cleaned for display) when clicking it looks outward-facing or destructive.
     static func riskyLabel(_ element: UIElementInfo) -> String? {
         guard committingRoles.contains(element.role), !element.isTextInput else { return nil }
         let words = words(element.label)
-        // Short labels only: a long link text that merely mentions "delete" is not a Delete button.
-        guard !words.isEmpty, words.count <= 4, riskyPhrases.contains(where: { words.starts(with: $0) }) else { return nil }
+        // Short-ish labels only: a long link text that merely mentions "delete" is not a Delete button.
+        // The risky phrase may appear anywhere in those first words ("Click here to send"), not just first.
+        guard !words.isEmpty, words.count <= 6 else { return nil }
+        let phraseHit = riskyPhrases.contains { phrase in
+            guard phrase.count <= words.count else { return false }
+            return (0...(words.count - phrase.count)).contains { start in
+                Array(words[start..<(start + phrase.count)]) == phrase
+            }
+        }
+        guard phraseHit else { return nil }
         return ObservationFormatter.clean(element.label, max: 40)
     }
 
@@ -154,10 +208,17 @@ enum RiskGate {
     /// Typed text that runs a command able to change or delete files: `sudo`, `rm -r`/`-f`, piping a download
     /// into a shell, disk erasing, `chmod -R`, … Returns the matching command.
     static func dangerousShellText(_ text: String) -> String? {
+        // Command basenames may carry a path (`/usr/bin/rm`, `\rm`) and flags may be uppercase or long
+        // (`rm -R`, `chmod --recursive`, `git push origin main --force`): match those spellings too.
         let patterns = [
-            #"(^|[\s;&|(])sudo\s"#, #"(^|[\s;&|(])rm\s+-[a-zA-Z]*[rf]"#, #"(curl|wget)[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b"#,
-            #"(^|[\s;&|(])mkfs"#, #"diskutil\s+(erase|partition|zero)"#, #"(^|[\s;&|(])dd\s+if="#,
-            #"chmod\s+-R\s"#, #"chown\s+-R\s"#, #":\(\)\s*\{"#, #"git\s+push\s+(-f|--force)"#,
+            #"(^|[\s;&|(\\])([^\s;&|]*/)?sudo\s"#,
+            #"(^|[\s;&|(\\])([^\s;&|]*/)?rm\s+-[a-zA-Z]*[rRfF]"#,
+            #"(^|[\s;&|(\\])([^\s;&|]*/)?rm\s+--(recursive|force)"#,
+            #"(curl|wget)[^\n|]*\|\s*(sudo\s+)?([^\s;&|]*/)?(ba|z)?sh\b"#,
+            #"(^|[\s;&|(\\])([^\s;&|]*/)?mkfs"#, #"diskutil\s+(erase|partition|zero)"#,
+            #"(^|[\s;&|(\\])([^\s;&|]*/)?dd\s+if="#,
+            #"chmod\b[^\n;]*\s(--recursive|-[a-zA-Z]*R\b)"#, #"chown\b[^\n;]*\s(--recursive|-[a-zA-Z]*R\b)"#,
+            #":\(\)\s*\{"#, #"git\s+push\b[^\n;]*--force"#,
         ]
         for pattern in patterns {
             if let match = text.range(of: pattern, options: .regularExpression) {
@@ -187,10 +248,18 @@ enum RiskGate {
     ]
 
     static func isMessagingApp(screen: ScreenObservation?, openedApp: String?) -> Bool {
-        if let openedApp { return messagingAppNames.contains(normalizedAppName(openedApp)) }
+        // An opened target may be a web app (`discord.com/app`), a bundle id (`com.hnc.Discord`) or a
+        // variant name (`WhatsApp Business`): match known names as substrings of the normalized target.
+        if let openedApp {
+            let target = normalizedAppName(openedApp)
+            return messagingAppNames.contains(target)
+                || messagingAppNames.contains { $0.count >= 5 && target.contains($0) }
+        }
         guard let screen else { return false }
-        return screen.bundleID.map { messagingBundleIDs.contains($0) } ?? false
-            || messagingAppNames.contains(normalizedAppName(screen.appName))
+        let bundleMatch = screen.bundleID.map { id in
+            messagingBundleIDs.contains { $0.lowercased() == id.lowercased() }
+        } ?? false
+        return bundleMatch || messagingAppNames.contains(normalizedAppName(screen.appName))
     }
 
     private static func normalizedAppName(_ name: String) -> String {
