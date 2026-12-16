@@ -146,9 +146,13 @@ final class ReleaseHardeningTests: XCTestCase {
 
     func testSanitizedDetailCatchesTransformedKeyEchoes() {
         let key = "sk-AbC1234567890secret"
-        XCTAssertNil(HTTPModelErrors.sanitizedDetail("failed: \(key)", secret: key))
-        XCTAssertNil(HTTPModelErrors.sanitizedDetail("failed: \(key.lowercased())", secret: key), "lowercased echo")
-        XCTAssertNil(HTTPModelErrors.sanitizedDetail("failed: \(key.uppercased())", secret: key), "uppercased echo")
+        // A whole-key echo (any case) is fully replaced: safe to show, and the key is gone.
+        for echo in [key, key.lowercased(), key.uppercased()] {
+            let detail = HTTPModelErrors.sanitizedDetail("failed: \(echo)", secret: key)
+            XCTAssertNotNil(detail)
+            XCTAssertFalse(detail?.lowercased().contains(key.lowercased()) ?? true, "echo case must not survive: \(echo)")
+        }
+        // Partial or spaced-out echoes can't be replaced cleanly: the detail is dropped instead.
         XCTAssertNil(HTTPModelErrors.sanitizedDetail("bad key: AbC1234567890sec", secret: key), "partial echo")
         XCTAssertNil(HTTPModelErrors.sanitizedDetail("echo \(key.replacingOccurrences(of: "1234", with: "1 2 3 4"))", secret: key),
                      "spaced-out echo")
@@ -238,7 +242,7 @@ final class ReleaseHardeningTests: XCTestCase {
 
     func testOpenCodeServerURLPercentEncodesIDs() {
         let url = OpenCodeSession.serverURL(URL(string: "http://127.0.0.1:1234")!,
-                                            path: "/session/a/b?x y/session")
+                                            segments: ["session", "a/b?x y", "session"])
         XCTAssertEqual(url?.absoluteString, "http://127.0.0.1:1234/session/a%2Fb%3Fx%20y/session")
     }
 

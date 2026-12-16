@@ -284,8 +284,13 @@ public struct ClaudeLaunchConfig: Sendable, Equatable {
         var output: [String] = []
         var skipNext = false
         for argument in arguments {
-            if skipNext { skipNext = false; continue }
             let flag = argument.split(separator: "=", maxSplits: 1).first.map(String.init) ?? argument
+            if skipNext {
+                // The skipped token may itself be a denied flag (`--dangerously-… --model x`): its
+                // value must be skipped too, or the value leaks through as a bare argument.
+                skipNext = deniedExtraFlags.contains(flag) && !argument.contains("=")
+                continue
+            }
             if deniedExtraFlags.contains(flag) {
                 if !argument.contains("=") { skipNext = true }
                 continue

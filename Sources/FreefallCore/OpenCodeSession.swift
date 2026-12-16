@@ -210,7 +210,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     private func createSession(generation gen: UInt64, server: OpenCodeServerProcess) {
         Task { [weak self] in
             do {
-                let created = try await self?.post(server, path: "/session", body: ["title": "Freefall"])
+                let created = try await self?.post(server, segments: ["session"], body: ["title": "Freefall"])
                 guard let self, self.generation == gen else { return }
                 guard let id = created?["id"] as? String else { throw OpenCodeError.failed("OpenCode didn't create a session.") }
                 self.sessionID = id
@@ -385,7 +385,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         ]
         turn.promptTask = Task { [weak self] in
             do {
-                _ = try await self?.post(server, path: "/session/\(sessionID)/prompt_async", body: body)
+                _ = try await self?.post(server, segments: ["session", sessionID, "prompt_async"], body: body)
             } catch {
                 guard let self, self.active === turn, !Task.isCancelled else { return }
                 self.fail(turn, message: "OpenCode didn't accept the message: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
@@ -489,12 +489,12 @@ public final class OpenCodeSession: ClaudeSessioning {
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.post(server, path: "/permission/\(requestID)/reply", body: body)
+                _ = try await self.post(server, segments: ["permission", requestID, "reply"], body: body)
             } catch where Self.isNotFound(error) {
                 return
             } catch {
                 do {
-                    _ = try await self.post(server, path: "/session/\(sessionID)/permissions/\(requestID)", body: ["response": "reject"])
+                    _ = try await self.post(server, segments: ["session", sessionID, "permissions", requestID], body: ["response": "reject"])
                 } catch where Self.isNotFound(error) {
                     return
                 } catch {
@@ -518,7 +518,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     private func abortOpenCodeSession(server: OpenCodeServerProcess, sessionID: String) {
-        Task { [weak self] in _ = try? await self?.post(server, path: "/session/\(sessionID)/abort", body: [:]) }
+        Task { [weak self] in _ = try? await self?.post(server, segments: ["session", sessionID, "abort"], body: [:]) }
     }
 
     private func dropTurns() {
@@ -531,19 +531,19 @@ public final class OpenCodeSession: ClaudeSessioning {
 
     // MARK: HTTP
 
-    /// The URL for `path` on the local server, with each segment percent-encoded. Session/request ids
-    /// come from the server: an id containing `/`, `?` or a space must stay one segment, and a string
-    /// that still won't form a URL is an error, never a force-unwrap crash.
-    nonisolated static func serverURL(_ base: URL, path: String) -> URL? {
+    /// The URL for `segments` on the local server, each percent-encoded. Session/request ids come
+    /// from the server and are passed as whole segments: an id containing `/`, `?` or a space stays
+    /// one segment, and a string that still won't form a URL is an error, never a force-unwrap crash.
+    nonisolated static func serverURL(_ base: URL, segments: [String]) -> URL? {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~!$&'()*+,;=:@"))
-        let encoded = path.split(separator: "/", omittingEmptySubsequences: false)
+        let encoded = segments
             .map { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
             .joined(separator: "/")
-        return URL(string: base.absoluteString + encoded)
+        return URL(string: base.absoluteString + "/" + encoded)
     }
 
-    private func post(_ server: OpenCodeServerProcess, path: String, body: [String: Any]) async throws -> [String: Any]? {
-        guard let url = Self.serverURL(server.url, path: path) else {
+    private func post(_ server: OpenCodeServerProcess, segments: [String], body: [String: Any]) async throws -> [String: Any]? {
+        guard let url = Self.serverURL(server.url, segments: segments) else {
             throw OpenCodeError.failed("OpenCode gave an unusable session id.")
         }
         var request = URLRequest(url: url)
