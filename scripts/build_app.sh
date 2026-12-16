@@ -14,8 +14,9 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 APP_NAME="Freefall"
 BUNDLE_ID="app.freefall.mac"
-VERSION="0.1.0"
-BUILD_NUMBER="1"
+# Release builds set FREEFALL_VERSION (the release workflow passes the tag, minus the "v").
+VERSION="${FREEFALL_VERSION:-0.2.0}"
+BUILD_NUMBER="${FREEFALL_BUILD_NUMBER:-2}"
 
 BUILD_DIR="$ROOT/build"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"

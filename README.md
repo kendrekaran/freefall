@@ -288,6 +288,7 @@ scripts/
 docs/
   PROVIDERS.md         Provider setup, endpoints and adding a new provider.
   ARCHITECTURE.md      How the agent loop works and why it is fast.
+  WINDOWS.md           Windows port status and plan (core builds on Windows; no Windows app yet).
 ```
 
 ## Development
