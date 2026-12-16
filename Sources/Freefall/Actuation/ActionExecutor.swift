@@ -55,7 +55,7 @@ final class ActionExecutor: ActionExecuting {
     /// Password fields the user approved typing into, each approval for that field only.
     private var approvedPasswordFields: [(element: AXUIElement, uptime: TimeInterval)] = []
     /// The last approved guarded-shortcut or `open` prompt, cleared by any other approval.
-    private var lastExactApproval: (prompt: String, uptime: TimeInterval)?
+    private var lastExactApproval: (key: String, uptime: TimeInterval)?
     private var isDroppingAfterDecline = false
     private var droppedAfterDeclineCount = 0
 
@@ -333,8 +333,8 @@ final class ActionExecutor: ActionExecuting {
             }
             let result: String
             do {
-                result = try await launcher.open(target) { prompt in
-                    try await requireExactApproval(prompt, generation: gen)
+                result = try await launcher.open(target) { prompt, key in
+                    try await requireExactApproval(prompt, key: key, generation: gen)
                 }
             } catch let error as ExecutorError {
                 throw error // the user declined
@@ -432,6 +432,15 @@ final class ActionExecutor: ActionExecuting {
         await prepareKeyboard() // a question takes the keyboard
         try Task.checkCancellation()
 
+        // Focus may have moved while the question was up: re-read before ⌘A selects (and replaces) text.
+        let freshField = await ActuationAX.focusedField()
+        try Task.checkCancellation()
+        if !knownSecure, !freshField.isSameElement(as: field) {
+            try await checkPasswordField(freshField, generation: gen)
+            await prepareKeyboard()
+            try Task.checkCancellation()
+        }
+
         await input.press([KeyCombo(modifiers: [.command], key: "a")])
         await settle(Self.keySettle)
         try Task.checkCancellation()
@@ -492,10 +501,23 @@ final class ActionExecutor: ActionExecuting {
     /// way, so `type "name\tpassword"` can't skip the password question.
     private func typeGuarded(_ text: String, firstField: ActuationAX.FocusedField, action: Action,
                              generation gen: Int) async throws {
-        let parts = input.willPaste(text) ? [text] : Self.focusParts(of: text)
+        // Paste puts the text on the world-readable general pasteboard: never for a secure or
+        // unclassified field (chunked typing instead, which also re-checks focus at every Tab/Return).
+        let mayPaste = firstField.security == .notSecure
+        let parts = (mayPaste && input.willPaste(text)) ? [text] : Self.focusParts(of: text)
         var field = firstField
         for (index, part) in parts.enumerated() {
-            if index > 0 {
+            if index == 0 {
+                // The caller's field read can be stale by now (focus moved while it was taken, or a
+                // dialog/app stole it): re-read and re-check before the first keystroke.
+                let fresh = await ActuationAX.focusedField()
+                try Task.checkCancellation()
+                if !fresh.isSameElement(as: field) {
+                    field = fresh
+                    announce(action, Self.typeDescription(part, into: field))
+                    try await checkPasswordField(field, generation: gen)
+                }
+            } else {
                 field = await focusedField(after: parts[index - 1], previous: field)
                 try Task.checkCancellation()
                 announce(action, Self.typeDescription(part, into: field))
@@ -503,7 +525,7 @@ final class ActionExecutor: ActionExecuting {
             }
             await prepareKeyboard()
             try Task.checkCancellation()
-            await input.type(part)
+            await input.type(part, allowPaste: mayPaste && field.security == .notSecure)
         }
         await settle(Self.typeSettle)
     }
@@ -736,16 +758,18 @@ final class ActionExecutor: ActionExecuting {
 
     // MARK: - Confirmation
 
-    /// Asks before typing into a password field, or into a field whose kind couldn't be read,
-    /// unless the `confirm` right before this action covers it or the user already approved that
-    /// very field. Approving a password field covers that field only.
+    /// Asks before typing into a password field, or into a field whose kind couldn't be read.
+    /// A password field always gets this executor-written prompt (or a same-field approval from
+    /// just before): a model-written `confirm` naming some other step must not cover credentials.
+    /// An unclassified field is still covered by a model `confirm` immediately before the action.
+    /// Approving a password field covers that field only.
     private func checkPasswordField(_ field: ActuationAX.FocusedField, generation gen: Int) async throws {
         let prompt: String
         switch field.security {
         case .notSecure:
             return
         case .secure:
-            if actionIsConfirmed || isApprovedPasswordField(field.element) { return }
+            if isApprovedPasswordField(field.element) { return }
             prompt = Self.passwordPrompt
         case .unknown:
             if actionIsConfirmed { return }
@@ -767,15 +791,18 @@ final class ActionExecutor: ActionExecuting {
     }
 
     /// Asks with an executor-written prompt naming the exact step (a guarded shortcut, or an
-    /// `open` that could run something). Only the same prompt approved just before, with no other
-    /// approval in between, skips the question; a model-written `confirm` never does.
-    private func requireExactApproval(_ prompt: String, generation gen: Int) async throws {
-        if let last = lastExactApproval, last.prompt == prompt,
+    /// `open` that could run something). Only the same exact target approved just before, with no
+    /// other approval in between, skips the question; a model-written `confirm` never does. The
+    /// approval key is the full target, not the truncated display prompt (two long URLs sharing a
+    /// 200-character prefix display alike but must not share an approval).
+    private func requireExactApproval(_ prompt: String, key: String? = nil, generation gen: Int) async throws {
+        let approvalKey = key ?? prompt
+        if let last = lastExactApproval, last.key == approvalKey,
            ProcessInfo.processInfo.systemUptime - last.uptime < Self.approvalWindow {
             return
         }
         try await askUser(prompt, generation: gen)
-        lastExactApproval = (prompt: prompt, uptime: ProcessInfo.processInfo.systemUptime)
+        lastExactApproval = (key: approvalKey, uptime: ProcessInfo.processInfo.systemUptime)
     }
 
     /// Asks the user; throws `.declined` on "no", or `CancellationError` if the queue was
