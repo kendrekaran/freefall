@@ -24,7 +24,12 @@ public enum ClaudeSessionError: Error, LocalizedError, Equatable {
 private let claudeLog = Logger(subsystem: "app.freefall", category: "claude")
 
 /// Writing to a pipe whose reader died must fail with EPIPE instead of killing Freefall.
+/// Windows has no SIGPIPE (writes fail with ERROR_BROKEN_PIPE instead), so there is nothing to ignore.
+#if os(Windows)
+private let claudeIgnoreSIGPIPE: Void = ()
+#else
 private let claudeIgnoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
+#endif
 
 /// The model backend: a long-lived `claude -p --input-format stream-json` process, plus (optionally)
 /// a pre-warmed standby process so that starting a new conversation costs no CLI startup time.

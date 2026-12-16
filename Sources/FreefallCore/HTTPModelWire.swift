@@ -1051,7 +1051,10 @@ enum HTTPModelTransport {
         }
     }
 
-    static func readBody(_ bytes: URLSession.AsyncBytes, limit: Int) async throws -> String {
+    // Generic over the byte sequence rather than naming `URLSession.AsyncBytes`: that nested type
+    // does not exist in Windows FoundationNetworking, while `bytes(for:)` still returns a UInt8 sequence.
+    static func readBody<Bytes: AsyncSequence>(_ bytes: Bytes, limit: Int) async throws -> String
+        where Bytes.Element == UInt8 {
         var data = Data()
         for try await byte in bytes {
             data.append(byte)
@@ -1060,7 +1063,8 @@ enum HTTPModelTransport {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func readAnthropicSSE(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readAnthropicSSE<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         var splitter = HTTPLineSplitter()
         var parser = SSEParser()
         var finished = false
@@ -1098,7 +1102,8 @@ enum HTTPModelTransport {
 
     /// A non-streaming JSON answer: an error body (sometimes sent with status 200) or a complete message
     /// from a server that ignored `stream: true`.
-    private static func readAnthropicJSON(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readAnthropicJSON<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         let body = try await readBody(bytes, limit: 8 * 1024 * 1024)
         guard let object = jsonObject(body) else { throw HTTPModelFailure.invalidResponse }
         if let failure = HTTPModelErrors.failure(json: object, status: nil) { throw failure }
@@ -1114,8 +1119,9 @@ enum HTTPModelTransport {
     /// OpenAI SSE: text from `choices[0].delta.content` until `data: [DONE]`. A stream that ends without
     /// `[DONE]` still counts as complete once a finish reason arrived (some servers omit it). Inline
     /// `<think>` reasoning is removed by `thinkFilter`.
-    private static func readOpenAISSE(_ bytes: URLSession.AsyncBytes, thinkFilter: ThinkTagFilter,
-                                      emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOpenAISSE<Bytes: AsyncSequence>(_ bytes: Bytes, thinkFilter: ThinkTagFilter,
+                                                            emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         var splitter = HTTPLineSplitter()
         var parser = SSEParser()
         var filter = thinkFilter
@@ -1168,7 +1174,8 @@ enum HTTPModelTransport {
 
     /// A non-streaming JSON answer: an error body (sometimes sent with status 200) or a complete
     /// `chat.completion` from a server that ignored `stream: true`.
-    private static func readOpenAIJSON(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOpenAIJSON<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         let body = try await readBody(bytes, limit: 8 * 1024 * 1024)
         guard let object = jsonObject(body) ?? HTTPModelErrors.firstJSONObjectInArray(body) else {
             throw HTTPModelFailure.invalidResponse
@@ -1190,7 +1197,8 @@ enum HTTPModelTransport {
         emit(.finished)
     }
 
-    private static func readOllama(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOllama<Bytes: AsyncSequence>(_ bytes: Bytes, emit: (HTTPStreamEvent) -> Void) async throws
+        where Bytes.Element == UInt8 {
         var splitter = HTTPLineSplitter()
         var started = false
         var finished = false

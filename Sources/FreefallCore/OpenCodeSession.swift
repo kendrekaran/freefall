@@ -277,7 +277,7 @@ public final class OpenCodeSession: ClaudeSessioning {
                 let nextAttempt = delivered ? 0 : attempt + 1
                 let delayMs = min(500 * (1 << min(nextAttempt, 4)), 5_000)
                 try? await Task.sleep(for: .milliseconds(delayMs))
-                guard let self, self.generation == gen, !Task.isCancelled, server.isRunning else { return }
+                guard self.generation == gen, !Task.isCancelled, server.isRunning else { return }
                 self.startEventStream(server: server, generation: gen, attempt: nextAttempt)
             }
         }
