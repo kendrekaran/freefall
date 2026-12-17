@@ -116,10 +116,11 @@ The panel never takes the keyboard on its own: a confirmation card appears witho
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
        --model <model> --effort <effort> --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}'
-       --safe-mode --disable-slash-commands --no-session-persistence --system-prompt <prompt>
+       --safe-mode --disable-slash-commands --no-session-persistence
+       --settings '{"advisorModel":""}' --system-prompt <prompt>
 ```
 
-Built-in tools, MCP servers, plugins, slash commands and `CLAUDE.md` files are all off, so the model does nothing but write commands. A second process is kept warm as a standby, so a new conversation never waits for a cold start.
+Built-in tools, MCP servers, plugins, slash commands, `CLAUDE.md` files and the advisor tool are all off, so the model does nothing but write commands. `--safe-mode` keeps the user's `advisorModel` setting, so `--settings` clears it; otherwise the model can stop mid-turn to consult the advisor, which costs 5 to 45 seconds. A second process is kept warm as a standby, so a new conversation never waits for a cold start.
 
 **HTTPModelSession** (`HTTPModelSession.swift`, `HTTPModelWire.swift`, `HTTPModelErrors.swift`, `HTTPModelConfig.swift`) speaks HTTP to API providers and local servers. It behaves exactly like the CLI process from the agent loop's point of view: every `send` produces one result, sends queue in order, `interrupt` aborts the running turn. It:
 

@@ -266,6 +266,10 @@ public struct ClaudeLaunchConfig: Sendable, Equatable {
             "--safe-mode",
             "--disable-slash-commands",
             "--no-session-persistence",
+            // `--safe-mode` keeps the user's `advisorModel` setting, and with it the model can stop
+            // mid-turn to consult the server-side advisor tool (5 to 45 s per turn). An empty string
+            // turns it off; `null` does not.
+            "--settings", #"{"advisorModel":""}"#,
             "--system-prompt", systemPrompt,
         ] + extraArguments
     }
