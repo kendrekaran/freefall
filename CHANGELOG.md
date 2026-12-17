@@ -59,6 +59,7 @@ All notable changes to Glide are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- With Claude Code, a user's `advisorModel` setting (which `--safe-mode` keeps) let the model stop mid-turn to consult the advisor tool, adding 5 to 45 seconds to a step. Glide now turns the advisor off for its own Claude Code process.
 - The command bar cut its conversation, error messages included, down to a one-pixel sliver. Errors now show in full, with Try Again and Settings… buttons.
 - Invisible characters (zero-width spaces, direction marks) in on-screen labels could hide a Send or Delete button from the risk gate. They are now removed.
 - An approved `confirm` with unrelated text could cover a risky click that followed it (for example a `confirm "Open settings?"` before a click on "Delete account").

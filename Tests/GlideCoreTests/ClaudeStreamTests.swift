@@ -161,6 +161,7 @@ final class ClaudeLaunchConfigTests: XCTestCase {
         XCTAssertEqual(value(after: "--tools"), "")
         XCTAssertEqual(value(after: "--system-prompt"), "PROMPT")
         XCTAssertTrue(args.contains("--no-session-persistence"))
+        XCTAssertEqual(value(after: "--settings"), #"{"advisorModel":""}"#)
         XCTAssertEqual(args.last, "--debug")
     }
 
