@@ -136,6 +136,49 @@ enum RiskGate {
         ["move", "to", "trash"], ["move", "to", "bin"], ["uninstall"], ["sign", "out"], ["log", "out"],
     ]
 
+    /// Japanese label parts of buttons that send, publish, pay or delete. Japanese has no spaces between
+    /// words, so these are matched as substrings of short labels rather than as whole words
+    /// ("送信", "メールを送信", "削除する" and "ゴミ箱に移動" all match).
+    private static let riskyJapanese = [
+        "送信", "送る", "投稿", "ポスト", "ツイート", "公開", "返信", "提出", "購入", "買う", "支払", "注文", "決済",
+        "送金", "振込", "振り込", "送付", "確定", "申し込", "申込", "レジに進む", "削除", "消去", "消す", "取り除く",
+        "除去", "破棄", "退会", "解約", "ゴミ箱に移動", "ゴミ箱に入れる", "ゴミ箱に捨てる",
+        "ゴミ箱を空", "アンインストール", "サインアウト", "ログアウト",
+    ]
+
+    /// What turns a matched part into a noun rather than an action: a folder, a history or a status
+    /// ("送信済み", "注文履歴", "支払い方法", "送信中", "非公開"). English matches whole leading words, so
+    /// "Sent" or "Order history" never ask; these keep Japanese folder and settings links from asking either.
+    static let japaneseNounSuffixes = ["済", "履歴", "方法", "設定", "先", "者", "一覧", "内容", "状況", "情報", "中", "日時", "待ち"]
+    private static let japaneseNegatingPrefixes: Set<Character> = ["非", "未"]
+
+    /// Whether `text` contains one of `parts` used as an action: not followed by a noun suffix and not
+    /// preceded by 非 or 未.
+    static func containsJapaneseAction(_ text: String, _ parts: [String],
+                                       nounSuffixes: [String] = japaneseNounSuffixes) -> Bool {
+        parts.contains { part in
+            var searchStart = text.startIndex
+            while let range = text.range(of: part, range: searchStart..<text.endIndex) {
+                let rest = text[range.upperBound...].drop { $0 == "い" || $0 == "み" }
+                let negated = range.lowerBound > text.startIndex
+                    && japaneseNegatingPrefixes.contains(text[text.index(before: range.lowerBound)])
+                let noun = nounSuffixes.contains { rest.hasPrefix($0) } || text[range.upperBound...].hasPrefix("済")
+                if !negated && !noun { return true }
+                searchStart = range.upperBound
+            }
+            return false
+        }
+    }
+
+    /// Longest Japanese label (in characters, spaces and punctuation left out) still judged a button.
+    private static let maxJapaneseLabelLength = 15
+
+    /// Whether the words of a label, joined, are a short Japanese label containing one of `parts`.
+    private static func shortJapaneseLabel(_ words: [String], contains parts: [String]) -> Bool {
+        let joined = words.joined()
+        return joined.count <= maxJapaneseLabelLength && containsJapaneseAction(joined, parts)
+    }
+
     /// The element a click lands on: by id, or the smallest element of `roles` (any role for nil) under a point.
     static func element(at target: Target, in screen: ScreenObservation,
                         roles: Set<String>? = committingRoles) -> UIElementInfo? {
@@ -150,9 +193,25 @@ enum RiskGate {
         }
     }
 
+    /// `text` with full-width Latin and half-width katakana folded to their usual forms (ＯＫ is OK, ﾛｸﾞｱｳﾄ is
+    /// ログアウト) and the hiragana spelling ごみ箱 written as ゴミ箱, so one list covers every spelling.
+    static func normalized(_ text: String) -> String {
+        // Only the Halfwidth and Fullwidth Forms block is folded: full NFKC would also turn "Send™" into "sendtm".
+        var folded = ""
+        for scalar in text.unicodeScalars {
+            if (0xFF00...0xFFEF).contains(scalar.value) {
+                folded += String(scalar).precomposedStringWithCompatibilityMapping
+            } else {
+                folded.unicodeScalars.append(scalar)
+            }
+        }
+        // NFC joins a folded half-width ﾞ or ﾟ to its kana (ｸﾞ is グ).
+        return folded.precomposedStringWithCanonicalMapping.replacingOccurrences(of: "ごみ箱", with: "ゴミ箱")
+    }
+
     /// The words of a label, lowercased, with invisible characters removed ("Se\u{200B}nd" is "send").
     static func words(_ label: String) -> [String] {
-        let visible = String(String.UnicodeScalarView(label.unicodeScalars.filter { $0.properties.generalCategory != .format }))
+        let visible = String(String.UnicodeScalarView(normalized(label).unicodeScalars.filter { $0.properties.generalCategory != .format }))
         return visible.lowercased().split { !$0.isLetter }.map(String.init)
     }
 
@@ -161,7 +220,9 @@ enum RiskGate {
         guard committingRoles.contains(element.role), !element.isTextInput else { return nil }
         let words = words(element.label)
         // Short labels only: a long link text that merely mentions "delete" is not a Delete button.
-        guard !words.isEmpty, words.count <= 4, riskyPhrases.contains(where: { words.starts(with: $0) }) else { return nil }
+        guard !words.isEmpty else { return nil }
+        let english = words.count <= 4 && riskyPhrases.contains(where: { words.starts(with: $0) })
+        guard english || shortJapaneseLabel(words, contains: riskyJapanese) else { return nil }
         return ObservationFormatter.clean(element.label, max: 40)
     }
 
@@ -186,6 +247,36 @@ enum RiskGate {
         "delete", "erase", "remove", "discard", "replace", "overwrite", "empty", "uninstall", "send", "pay", "purchase",
     ]
 
+    /// Japanese generic confirm buttons, matched as the whole label.
+    private static let japaneseConfirmLabels: Set<String> = [
+        "はい", "続ける", "続行", "続行する", "確認", "確認する", "確定", "確定する", "同意", "同意する", "許可", "許可する", "了解", "実行", "実行する",
+    ]
+
+    /// Beginnings of a Japanese confirm button in a dialog ("はい、続行します", "続行する"), like `confirmWords`.
+    private static let japaneseConfirmPrefixes = ["はい", "続行", "続ける", "確認", "確定", "同意", "許可", "実行"]
+
+    /// Japanese parts of a warning that a confirm button would accept.
+    private static let japaneseWarningPhrases = [
+        "削除", "消去", "元に戻せません", "元に戻すことはできません", "取り消せません", "取り消すことはできません",
+        "完全に", "上書き", "置き換え", "失われ", "破棄", "送信", "購入", "支払", "決済", "送金", "振込", "振り込",
+        "注文", "確定", "投稿", "公開", "送付", "退会", "解約", "ゴミ箱を空",
+        "アンインストール", "初期化", "サインアウト", "ログアウト",
+    ]
+
+    /// Japanese verbs that make a short dialog button destructive or outward-facing ("削除する", "空にする").
+    private static let japaneseCommittingVerbs = [
+        "削除", "消去", "消す", "破棄", "置き換え", "上書き", "空にする", "アンインストール", "送信", "支払", "購入", "確定",
+    ]
+
+    /// Japanese beginnings of buttons that back out of a dialog ("キャンセル", "後で"), like `backOutPhrases`.
+    private static let japaneseBackOutPrefixes = ["キャンセル", "いいえ", "閉じる", "戻る", "後で", "保持"]
+
+    /// Whether a Japanese label backs out: it starts with a back-out word or ends in a negative
+    /// ("削除しない", "保存しません"). Only the start counts, so 「上書き保存して閉じる」 still commits.
+    private static func japaneseBacksOut(_ joined: String) -> Bool {
+        japaneseBackOutPrefixes.contains(where: joined.hasPrefix) || joined.hasSuffix("しない") || joined.hasSuffix("しません")
+    }
+
     /// Label beginnings of buttons that back out of a dialog. "Don't Save" is in here because it doesn't
     /// match the verbs above anyway; it is not judged safe, only not asked about (as before).
     private static let backOutPhrases: [[String]] = [
@@ -199,9 +290,12 @@ enum RiskGate {
     static func acceptsDialogWarning(_ label: String) -> Bool {
         let words = words(label)
         guard !words.isEmpty, !backOutPhrases.contains(where: { words.starts(with: $0) }) else { return false }
-        if confirmLabels.contains(words.joined(separator: " ")) { return true }
+        if japaneseBacksOut(words.joined()) { return false }
+        if confirmLabels.contains(words.joined(separator: " ")) || japaneseConfirmLabels.contains(words.joined()) { return true }
         if confirmWords.contains(words[0]) { return true }
+        if words.joined().count <= maxJapaneseLabelLength, japaneseConfirmPrefixes.contains(where: words.joined().hasPrefix) { return true }
         return words.count <= 5 && words.contains(where: committingVerbs.contains)
+            || shortJapaneseLabel(words, contains: japaneseCommittingVerbs)
     }
 
     /// `text` (cleaned and shortened for a question) when it warns of deleting, sending or paying.
@@ -211,7 +305,9 @@ enum RiskGate {
         let warns = warningPhrases.contains { phrase in
             lowered.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
         }
-        return warns ? cleaned.truncatedForDisplay(60) : nil
+        // Warning text only drops folder and history names: 「ご注文内容を確定」 or 「お支払い方法」 in a dialog still warn.
+        let warnsInJapanese = containsJapaneseAction(normalized(cleaned), japaneseWarningPhrases, nounSuffixes: ["済", "履歴"])
+        return warns || warnsInJapanese ? cleaned.truncatedForDisplay(60) : nil
     }
 
     /// The warning a click on `element` would accept, or nil.
@@ -227,7 +323,9 @@ enum RiskGate {
         if let dialog = element.dialog {
             return acceptsDialogWarning(element.label) ? warning(in: dialog) : nil
         }
-        guard let screen, confirmLabels.contains(words(element.label).joined(separator: " ")) else { return nil }
+        let labelWords = words(element.label)
+        guard let screen, confirmLabels.contains(labelWords.joined(separator: " "))
+                || japaneseConfirmLabels.contains(labelWords.joined()) else { return nil }
         let texts = screen.elements.filter { $0.role == "AXStaticText" || $0.role == "AXHeading" }
             .map { [$0.label, $0.value ?? ""].joined(separator: " ") }
             + [screen.windowTitle ?? ""]
@@ -242,6 +340,7 @@ enum RiskGate {
     static func isTrash(_ label: String) -> Bool {
         let w = words(label)
         return w.contains("trash") || w.contains("bin") || w.contains("delete")
+            || normalized(label).contains("ゴミ箱") || label.contains("削除")
     }
 
     // MARK: Shell commands

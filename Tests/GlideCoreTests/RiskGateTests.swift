@@ -42,6 +42,116 @@ final class RiskGateTests: XCTestCase {
         XCTAssertNil(RiskGate.question(for: .move(.element(1)), screen: s, openedApp: nil))
     }
 
+    func testJapaneseRiskyButtons() {
+        let s = screen(app: "LINE", bundleID: "jp.naver.line.mac", [
+            element(1, "送信"), element(2, "メールを送信"), element(3, "削除する"), element(4, "ゴミ箱に移動"),
+            element(5, "今すぐ購入"), element(6, "アーカイブ"), element(7, "送\u{200B}信"),
+            element(8, "送信済みメールの保存期間と削除のルールについての詳しい説明", role: "AXLink"),
+            element(9, "送信", role: "AXStaticText"), element(10, "メッセージを入力", role: "AXTextArea"),
+        ])
+        func question(_ id: Int) -> String? { RiskGate.question(for: click(.element(id)), screen: s, openedApp: nil) }
+        XCTAssertEqual(question(1), "Click “送信” in LINE?")
+        XCTAssertEqual(question(2), "Click “メールを送信” in LINE?")
+        XCTAssertEqual(question(3), "Click “削除する” in LINE?")
+        XCTAssertEqual(question(4), "Click “ゴミ箱に移動” in LINE?")
+        XCTAssertEqual(question(5), "Click “今すぐ購入” in LINE?")
+        XCTAssertNil(question(6))
+        XCTAssertEqual(question(7), "Click “送信” in LINE?", "invisible characters don't hide a Japanese label")
+        XCTAssertNil(question(8), "a long link text is not a button label")
+        XCTAssertNil(question(9), "static text is not a button")
+        XCTAssertNil(question(10), "a chat field's placeholder is not a send button")
+    }
+
+    func testJapaneseDialogs() {
+        let deleteText = "3項目を削除しますか？この操作は取り消せません。"
+        let saveText = "変更内容を保存しますか？保存しないと変更内容は失われます。"
+        let s = screen(app: "Finder", bundleID: "com.apple.finder", [
+            inDialog(1, "削除", deleteText), inDialog(2, "キャンセル", deleteText), inDialog(3, "はい", deleteText),
+            inDialog(4, "削除しない", deleteText), inDialog(5, "OK", deleteText),
+            inDialog(6, "保存", saveText), inDialog(7, "保存しない", saveText),
+        ])
+        func question(_ id: Int) -> String? { RiskGate.question(for: click(.element(id)), screen: s, openedApp: nil) }
+        XCTAssertNotNil(question(1))
+        XCTAssertNil(question(2), "キャンセル backs out")
+        XCTAssertEqual(question(3), "Click “はい” in Finder? The dialog says “3項目を削除しますか？この操作は取り消せません。”.")
+        XCTAssertNotNil(question(4), "削除しない is risky as a plain button label; asking once too often is the safe side")
+        XCTAssertNotNil(question(5))
+        XCTAssertNil(question(6), "保存 is not destructive")
+        XCTAssertNil(question(7), "保存しない backs out of the dialog")
+        XCTAssertFalse(RiskGate.acceptsDialogWarning("削除しない"), "削除しない backs out of a dialog")
+
+        let noDialogText = screen(app: "Finder", bundleID: "com.apple.finder", [
+            element(1, "ゴミ箱の項目を完全に消去してもよろしいですか？", role: "AXStaticText"), element(2, "はい"),
+        ])
+        XCTAssertNotNil(RiskGate.question(for: click(.element(2)), screen: noDialogText, openedApp: nil),
+                        "a generic Japanese confirm answering a warning elsewhere on screen asks")
+        let harmless = screen(app: "Finder", bundleID: "com.apple.finder", [
+            element(1, "アップデートがあります", role: "AXStaticText"), element(2, "はい"),
+        ])
+        XCTAssertNil(RiskGate.question(for: click(.element(2)), screen: harmless, openedApp: nil))
+    }
+
+    func testJapaneseFolderAndHistoryLinksDontAsk() {
+        let labels = ["送信済み", "送信済みメール", "ゴミ箱", "注文履歴", "購入履歴", "支払い方法", "非公開", "送信中", "送信先", "削除済みアイテム"]
+        let s = screen(labels.enumerated().map { element($0.offset + 1, $0.element, role: "AXLink") })
+        for (i, label) in labels.enumerated() {
+            XCTAssertNil(RiskGate.question(for: click(.element(i + 1)), screen: s, openedApp: nil), label)
+        }
+        let sidebar = screen([element(1, "送信済み", role: "AXStaticText"), element(2, "削除済みアイテム", role: "AXStaticText"), element(3, "OK")])
+        XCTAssertNil(RiskGate.question(for: click(.element(3)), screen: sidebar, openedApp: nil), "a Sent folder name is not a warning")
+        XCTAssertTrue(RiskGate.containsJapaneseAction("支払う", ["支払"]))
+        XCTAssertTrue(RiskGate.containsJapaneseAction("送信済みを確認して送信", ["送信"]), "a later action use still counts")
+    }
+
+    func testMoreJapaneseActionsAsk() {
+        let labels = ["ゴミ箱に入れる", "ゴミ箱に捨てる", "今すぐ買う", "ポストする", "ツイート", "送る", "退会する", "解約"]
+        let s = screen(labels.enumerated().map { element($0.offset + 1, $0.element, role: "AXMenuItem") })
+        for (i, label) in labels.enumerated() {
+            XCTAssertNotNil(RiskGate.question(for: click(.element(i + 1)), screen: s, openedApp: nil), label)
+        }
+        let deleteText = "このファイルは完全に削除されます。"
+        let d = screen(app: "Finder", bundleID: "com.apple.finder", [
+            inDialog(1, "はい、続行します", deleteText), inDialog(2, "続行する", deleteText), inDialog(3, "OK、続ける", deleteText),
+        ])
+        for id in 1...3 { XCTAssertNotNil(RiskGate.question(for: click(.element(id)), screen: d, openedApp: nil), "\(id)") }
+        let transfer = screen(app: "Safari", bundleID: "com.apple.Safari", [inDialog(1, "OK", "50,000円を送金しますか？")])
+        XCTAssertNotNil(RiskGate.question(for: click(.element(1)), screen: transfer, openedApp: nil))
+    }
+
+    func testJapaneseOrderConfirmsSpellingsAndCompoundButtons() {
+        let labels = ["確定する", "注文内容を確定する", "ごみ箱に移動", "ﾛｸﾞｱｳﾄ", "アカウントを消す", "書類を送付", "取り除く"]
+        let s = screen(labels.enumerated().map { element($0.offset + 1, $0.element) })
+        for (i, label) in labels.enumerated() {
+            XCTAssertNotNil(RiskGate.question(for: click(.element(i + 1)), screen: s, openedApp: nil), label)
+        }
+        let overwrite = "ファイルを上書きしますか？"
+        let order = "ご注文内容を確定してよろしいですか？お支払い方法：クレジットカード"
+        let d = screen(app: "Safari", bundleID: "com.apple.Safari", [
+            inDialog(1, "上書き保存して閉じる", overwrite), inDialog(2, "はい", order), inDialog(3, "ＯＫ", "3項目を削除しますか？"),
+            inDialog(4, "閉じる", overwrite), inDialog(5, "保存しません", overwrite),
+        ])
+        func question(_ id: Int) -> String? { RiskGate.question(for: click(.element(id)), screen: d, openedApp: nil) }
+        XCTAssertNotNil(question(1), "a committing button that also closes still commits")
+        XCTAssertNotNil(question(2), "an order confirmation warns even with 内容 and 方法 in it")
+        XCTAssertNotNil(question(3), "full-width ＯＫ is OK")
+        XCTAssertNotNil(RiskGate.question(for: click(.element(1)), screen: screen([element(1, "Send™")]), openedApp: nil),
+                        "only full- and half-width forms are folded: ™ doesn't join the word")
+        XCTAssertNil(question(4))
+        XCTAssertNil(question(5))
+        let dock = screen(app: "Finder", bundleID: "com.apple.finder", [
+            element(1, "Report.pdf", role: "AXImage"), element(2, "ごみ箱", role: "AXDockItem"),
+        ])
+        XCTAssertNotNil(RiskGate.question(for: .drag(from: .element(1), to: .element(2)), screen: dock, openedApp: nil))
+    }
+
+    func testDraggingOntoTheJapaneseTrashAsks() {
+        let dock = screen(app: "Finder", bundleID: "com.apple.finder", [
+            element(1, "Report.pdf", role: "AXImage"), element(2, "ゴミ箱", role: "AXDockItem"), element(3, "書類", role: "AXDockItem"),
+        ])
+        XCTAssertNotNil(RiskGate.question(for: .drag(from: .element(1), to: .element(2)), screen: dock, openedApp: nil))
+        XCTAssertNil(RiskGate.question(for: .drag(from: .element(1), to: .element(3)), screen: dock, openedApp: nil))
+    }
+
     func testPointClickOnARiskyButton() {
         let send = element(1, "Send", frame: CGRect(x: 1000, y: 700, width: 80, height: 30))
         let pane = element(2, "Compose area", frame: CGRect(x: 0, y: 0, width: 1280, height: 800))
